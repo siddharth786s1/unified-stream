@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-protocol",
+    "crates/core-crypto",
+    "crates/core-net",
+    "crates/signal-relay",
+    "crates/core-media",
+    "crates/core-input",
+    "crates/host-service",
+    "crates/host-agent",
+    "crates/client-core",
+    "apps/desktop-ui/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
