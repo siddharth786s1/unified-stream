@@ -19,8 +19,17 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
 bytes = "1.12.2"
+core-protocol = { path = "crates/core-protocol" }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 prost = "0.14.6"
+rand = "0.10.4"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "2.0.21"
+totp-rs = { version = "6.0.0", features = ["gen_secret", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["getrandom"] }
+zeroize = "1.8"
