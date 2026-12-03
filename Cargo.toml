@@ -17,3 +17,10 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+bytes = "1.12.2"
+prost = "0.14.6"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2.0.21"
