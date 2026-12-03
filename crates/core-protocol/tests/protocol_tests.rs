@@ -1,8 +1,8 @@
 use bytes::BytesMut;
 use core_protocol::{
     AuthChallenge, AuthResponse, AuthResult, ChannelId, ControlMessage, Disconnect, HostBusy,
-    PeerId, PermissionFlags, Ping, Pong, ProtocolError, RegisterHost, SessionAnswer, SessionError,
-    SessionLock, SessionOffer, TriggerSas, WireHeader,
+    PeerId, PeerIdConflict, PeerOffline, PermissionFlags, Ping, Pong, ProtocolError, RegisterAck,
+    RegisterHost, SessionAnswer, SessionError, SessionLock, SessionOffer, TriggerSas, WireHeader,
 };
 
 #[test]
@@ -218,6 +218,14 @@ fn permission_flags_roundtrip() {
     let json = serde_json::to_string(&flags).unwrap();
     let decoded: PermissionFlags = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, flags);
+
+    let all_json = serde_json::to_string(&PermissionFlags::ALL).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PermissionFlags>(&all_json).unwrap(),
+        PermissionFlags::ALL
+    );
+    assert!(serde_json::from_str::<PermissionFlags>(&u32::MAX.to_string()).is_err());
+    assert!(serde_json::from_str::<PermissionFlags>(&(1u32 << 5).to_string()).is_err());
 }
 
 #[test]
@@ -229,12 +237,24 @@ fn control_message_prost_and_serde_roundtrip() {
             signature: vec![0x22; 64],
             relay_region: "local".into(),
         }),
+        ControlMessage::RegisterAck(RegisterAck {
+            peer_id: "0021".into(),
+        }),
+        ControlMessage::PeerIdConflict(PeerIdConflict {
+            requested_peer_id: "0021".into(),
+            suggested_peer_id: "0021-AABBCC".into(),
+        }),
+        ControlMessage::PeerOffline(PeerOffline {
+            peer_id: "0021-AABBCC".into(),
+            request_id: 99,
+        }),
         ControlMessage::SessionOffer(SessionOffer {
             target_peer_id: "0021-AABBCC".into(),
             client_pubkey: vec![0x33; 32],
             ephemeral_x25519_pubkey: vec![0x44; 32],
             candidates: vec!["192.168.1.10:50000".into()],
             signature: vec![0x55; 64],
+            request_id: 7,
         }),
         ControlMessage::AuthChallenge(AuthChallenge {
             nonce: vec![0x66; 16],
@@ -249,6 +269,8 @@ fn control_message_prost_and_serde_roundtrip() {
         ControlMessage::HostBusy(HostBusy {
             peer_id: "0021".into(),
             reason: "active 1:1 session in progress".into(),
+            request_id: 8,
+            client_pubkey: vec![0x34; 32],
         }),
         ControlMessage::SessionAnswer(SessionAnswer {
             host_peer_id: "0021".into(),
@@ -256,6 +278,8 @@ fn control_message_prost_and_serde_roundtrip() {
             ephemeral_x25519_pubkey: vec![0x99; 32],
             candidates: vec!["203.0.113.5:41234".into()],
             signature: vec![0xAA; 64],
+            request_id: 7,
+            client_pubkey: vec![0x33; 32],
         }),
         ControlMessage::AuthResult(AuthResult {
             accepted: true,

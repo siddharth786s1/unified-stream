@@ -1,12 +1,11 @@
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not, Sub, SubAssign};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 /// Per-peer capability bitmask enforced by `host-service` and `host-agent`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PermissionFlags(u32);
 
 impl PermissionFlags {
@@ -135,6 +134,21 @@ impl Not for PermissionFlags {
 
     fn not(self) -> Self::Output {
         Self(!self.0 & Self::ALL.0)
+    }
+}
+
+impl Serialize for PermissionFlags {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PermissionFlags {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u32::deserialize(deserializer)?;
+        Self::from_bits(raw).ok_or_else(|| {
+            serde::de::Error::custom(format!("invalid permission flags bitmask: {raw:#x}"))
+        })
     }
 }
 

@@ -136,6 +136,8 @@ pub struct SessionOffer {
     pub candidates: Vec<String>,
     #[prost(bytes = "vec", tag = "5")]
     pub signature: Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub request_id: u64,
 }
 
 /// Host session answer carrying ICE/STUN candidates and ephemeral X25519 key.
@@ -151,6 +153,10 @@ pub struct SessionAnswer {
     pub candidates: Vec<String>,
     #[prost(bytes = "vec", tag = "5")]
     pub signature: Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub request_id: u64,
+    #[prost(bytes = "vec", tag = "7")]
+    pub client_pubkey: Vec<u8>,
 }
 
 /// Host authentication challenge sent inside the encrypted tunnel.
@@ -193,6 +199,36 @@ pub struct HostBusy {
     pub peer_id: String,
     #[prost(string, tag = "2")]
     pub reason: String,
+    #[prost(uint64, tag = "3")]
+    pub request_id: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub client_pubkey: Vec<u8>,
+}
+
+/// Server acknowledgement confirming a host Peer ID registration on `signal-relay`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
+pub struct RegisterAck {
+    #[prost(string, tag = "1")]
+    pub peer_id: String,
+}
+
+/// Rejection returned by `signal-relay` when a requested Peer ID is already bound to
+/// a different Ed25519 public key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
+pub struct PeerIdConflict {
+    #[prost(string, tag = "1")]
+    pub requested_peer_id: String,
+    #[prost(string, tag = "2")]
+    pub suggested_peer_id: String,
+}
+
+/// Notice returned by `signal-relay` when the target Peer ID is not currently online.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
+pub struct PeerOffline {
+    #[prost(string, tag = "1")]
+    pub peer_id: String,
+    #[prost(uint64, tag = "2")]
+    pub request_id: u64,
 }
 
 /// RTT probe ping payload.
@@ -226,7 +262,10 @@ pub struct TriggerSas {
 /// Envelope for Prost serialization of [`ControlMessage`] variants.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
 pub struct ControlEnvelope {
-    #[prost(oneof = "ControlMessage", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(
+        oneof = "ControlMessage",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+    )]
     pub message: Option<ControlMessage>,
 }
 
@@ -255,6 +294,12 @@ pub enum ControlMessage {
     Disconnect(Disconnect),
     #[prost(message, tag = "11")]
     TriggerSas(TriggerSas),
+    #[prost(message, tag = "12")]
+    RegisterAck(RegisterAck),
+    #[prost(message, tag = "13")]
+    PeerIdConflict(PeerIdConflict),
+    #[prost(message, tag = "14")]
+    PeerOffline(PeerOffline),
 }
 
 impl ControlMessage {
