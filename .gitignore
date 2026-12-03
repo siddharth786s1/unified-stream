@@ -1,0 +1,7 @@
+﻿/target/
+node_modules/
+.superpowers/
+*.db
+*.sqlite
+*.log
+apps/desktop-ui/dist/
