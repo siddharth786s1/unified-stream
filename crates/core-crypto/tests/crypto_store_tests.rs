@@ -1,4 +1,7 @@
 use std::fs;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_crypto::{
     verify_signature, AuthPolicy, CryptoError, DeviceIdentity, HostStore, SessionCipher,
@@ -273,12 +276,17 @@ fn auth_policy_verifies_pin_argon2id_and_totp_2fa() {
         .expect("valid totp secret");
     assert!(mfa_policy.totp_enabled());
 
-    assert!(mfa_policy.verify_pin_or_password("correct-horse-battery", Some(&valid_code)));
-    assert!(mfa_policy.verify_pin_or_password("991122", Some(&valid_code)));
     assert!(!mfa_policy.verify_pin_or_password("correct-horse-battery", None));
     assert!(!mfa_policy.verify_pin_or_password("correct-horse-battery", Some(wrong_code)));
     assert!(!mfa_policy.verify_pin_or_password("correct-horse-battery", Some("abcdef")));
     assert!(!mfa_policy.verify_pin_or_password("wrong-password", Some(&valid_code)));
+    assert!(mfa_policy.verify_pin_or_password("correct-horse-battery", Some(&valid_code)));
+
+    let pin_mfa_policy = AuthPolicy::default()
+        .with_pairing_pin("991122")
+        .with_totp_base32(totp_base32)
+        .expect("valid totp secret");
+    assert!(pin_mfa_policy.verify_pin_or_password("991122", Some(&valid_code)));
 
     // Invalid configurations rejected
     assert!(AuthPolicy::default()
@@ -417,6 +425,92 @@ fn host_store_persists_devices_permissions_settings_and_audit_across_reopen() {
         .expect("totp");
     let code = totp.generate_current().to_string();
     assert!(policy.verify_pin_or_password("unattended-pass-99", Some(&code)));
-    assert!(policy.verify_pin_or_password("774411", Some(&code)));
-    assert!(!policy.verify_pin_or_password("unattended-pass-99", None));
+    assert!(!policy.verify_pin_or_password("unattended-pass-99", Some(&code)));
+
+    let policy_for_pin = reopened_again
+        .load_auth_policy(Some("774411".to_owned()))
+        .expect("load pin policy");
+    assert!(policy_for_pin.verify_pin_or_password("774411", Some(&code)));
+    assert!(!policy_for_pin.verify_pin_or_password("unattended-pass-99", None));
+}
+
+#[test]
+fn auth_policy_rejects_totp_replay_within_step_and_skew_window() {
+    let hash = AuthPolicy::hash_password("hunter2-unattended").expect("hash password");
+    let totp_base32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let secret = TotpSecret::try_from_base32(totp_base32).expect("valid base32");
+    let totp = TotpBuilder::new()
+        .with_algorithm(TotpAlgorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .build()
+        .expect("build totp");
+
+    let policy = AuthPolicy::default()
+        .with_password_hash(&hash)
+        .expect("valid hash")
+        .with_totp_base32(totp_base32)
+        .expect("valid totp secret");
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time")
+        .as_secs();
+    let current_code = totp.generate(now_secs).to_string();
+    let prev_step_code = totp.generate(now_secs.saturating_sub(30)).to_string();
+
+    // Failed primary credential must NOT burn the current TOTP step
+    assert!(!policy.verify_pin_or_password("wrong-password", Some(&current_code)));
+
+    // First valid login succeeds and consumes the step
+    assert!(policy.verify_pin_or_password("hunter2-unattended", Some(&current_code)));
+
+    // Immediate replay of the same TOTP code in the same step must fail
+    assert!(!policy.verify_pin_or_password("hunter2-unattended", Some(&current_code)));
+
+    // Older step within the 90s skew window must also be rejected once a newer step succeeded
+    assert!(!policy.verify_pin_or_password("hunter2-unattended", Some(&prev_step_code)));
+}
+
+#[test]
+fn device_identity_load_or_generate_concurrent_access_is_atomic() {
+    let dir = tempdir().expect("create tempdir");
+    let key_path = Arc::new(dir.path().join("concurrent").join("device.key"));
+    let workers = 16;
+    let barrier = Arc::new(Barrier::new(workers));
+
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let path = Arc::clone(&key_path);
+            let gate = Arc::clone(&barrier);
+            thread::spawn(move || {
+                gate.wait();
+                DeviceIdentity::load_or_generate(&path).expect("concurrent load_or_generate")
+            })
+        })
+        .collect();
+
+    let identities: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("thread join"))
+        .collect();
+    let expected_pub = identities[0].pubkey_bytes();
+    let expected_peer = identities[0].peer_id();
+    for id in &identities[1..] {
+        assert_eq!(id.pubkey_bytes(), expected_pub);
+        assert_eq!(id.peer_id(), expected_peer);
+    }
+
+    let entries: Vec<_> = fs::read_dir(key_path.parent().expect("parent"))
+        .expect("read key dir")
+        .map(|entry| entry.expect("dir entry").file_name())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "no temporary files should remain: {entries:?}"
+    );
+    assert_eq!(entries[0], "device.key");
 }

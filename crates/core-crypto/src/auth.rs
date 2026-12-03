@@ -1,6 +1,7 @@
 //! Host-side authentication policy supporting pairing PINs, Argon2id passwords, and TOTP 2FA.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, ARGON2ID_IDENT};
 use sha2::{Digest, Sha256};
@@ -12,12 +13,13 @@ use crate::CryptoError;
 /// Host authentication verifier enforced inside `host-service` over the E2EE tunnel.
 ///
 /// Supports short pairing PINs, persistent Argon2id unattended password hashes, and
-/// optional RFC 6238 TOTP 2FA verification.
+/// optional RFC 6238 TOTP 2FA verification with single-use step replay protection.
 #[derive(Clone, Default)]
 pub struct AuthPolicy {
     pairing_pin: Option<String>,
     unattended_password_hash: Option<String>,
     totp_secret: Option<TotpSecret>,
+    last_totp_step: Arc<Mutex<Option<u64>>>,
 }
 
 impl AuthPolicy {
@@ -67,6 +69,7 @@ impl AuthPolicy {
         let secret = TotpSecret::from(secret);
         let _ = build_totp(&secret)?;
         self.totp_secret = Some(secret);
+        self.last_totp_step = Arc::new(Mutex::new(None));
         Ok(self)
     }
 
@@ -76,6 +79,7 @@ impl AuthPolicy {
             .map_err(|err| CryptoError::AuthConfig(format!("invalid Base32 TOTP secret: {err}")))?;
         let _ = build_totp(&secret)?;
         self.totp_secret = Some(secret);
+        self.last_totp_step = Arc::new(Mutex::new(None));
         Ok(self)
     }
 
@@ -109,21 +113,12 @@ impl AuthPolicy {
 
     /// Verifies `candidate` against the configured pairing PIN or Argon2id password hash,
     /// plus `totp_code` whenever TOTP 2FA is enabled.
+    ///
+    /// Evaluates primary credentials (including Argon2id when configured) before checking the
+    /// TOTP result so response timing cannot split password verification from 2FA validation,
+    /// and consumes each accepted TOTP time-step at most once per RFC 6238 §5.2.
     pub fn verify_pin_or_password(&self, candidate: &str, totp_code: Option<&str>) -> bool {
         if candidate.is_empty() {
-            return false;
-        }
-
-        let totp_ok = match &self.totp_secret {
-            None => true,
-            Some(secret) => {
-                let Some(code) = totp_code else {
-                    return false;
-                };
-                verify_totp_code(secret, code)
-            }
-        };
-        if !totp_ok {
             return false;
         }
 
@@ -144,7 +139,30 @@ impl AuthPolicy {
                 .is_ok()
         });
 
-        pin_matches || password_matches
+        let primary_ok = pin_matches || password_matches;
+
+        let Some(secret) = &self.totp_secret else {
+            return primary_ok;
+        };
+
+        let matched_step = totp_code.and_then(|code| verify_totp_step(secret, code));
+        let Some(step) = matched_step else {
+            return false;
+        };
+
+        if !primary_ok {
+            return false;
+        }
+
+        let mut last_step = self
+            .last_totp_step
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last_step.is_some_and(|prev| step <= prev) {
+            return false;
+        }
+        *last_step = Some(step);
+        true
     }
 }
 
@@ -183,11 +201,9 @@ fn build_totp(secret: &TotpSecret) -> Result<Totp, CryptoError> {
         .map_err(|err| CryptoError::AuthConfig(format!("invalid TOTP configuration: {err}")))
 }
 
-fn verify_totp_code(secret: &TotpSecret, code: &str) -> bool {
-    let Ok(totp) = build_totp(secret) else {
-        return false;
-    };
-    totp.check_current(code).is_some()
+fn verify_totp_step(secret: &TotpSecret, code: &str) -> Option<u64> {
+    let totp = build_totp(secret).ok()?;
+    totp.check_current(code)
 }
 
 /// Compares two strings in constant time via their SHA-256 digests so neither byte content

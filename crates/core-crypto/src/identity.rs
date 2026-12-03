@@ -3,7 +3,8 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_protocol::PeerId;
 use ed25519_dalek::{
@@ -14,6 +15,8 @@ use rand::rngs::SysRng;
 use zeroize::Zeroize;
 
 use crate::CryptoError;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent Ed25519 device identity used for host registration, signaling, and peer trust.
 #[derive(Clone)]
@@ -38,42 +41,44 @@ impl DeviceIdentity {
     }
 
     /// Loads an existing 32-byte Ed25519 identity key from `path`, or generates and persists a
-    /// new one if `path` does not exist yet.
+    /// new one atomically via temp-file + `sync_all` + `hard_link` if `path` does not exist yet.
     pub fn load_or_generate(path: &Path) -> Result<Self, CryptoError> {
         match fs::read(path) {
             Ok(bytes) => Self::decode_secret_bytes(bytes),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
+                let parent = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
                         fs::create_dir_all(parent)?;
+                        parent
                     }
-                }
+                    _ => Path::new("."),
+                };
 
                 let identity = Self::generate();
                 let mut seed = identity.signing_key.to_bytes();
 
-                match OpenOptions::new().write(true).create_new(true).open(path) {
-                    Ok(mut file) => {
-                        let write_res = (|| {
-                            file.write_all(&seed)?;
-                            file.sync_all()
-                        })();
-                        seed.zeroize();
-                        if let Err(io_err) = write_res {
-                            let _ = fs::remove_file(path);
-                            return Err(io_err.into());
-                        }
-                        Ok(identity)
-                    }
-                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                        seed.zeroize();
+                let tmp_path = unique_temp_path(parent, path);
+                let _cleanup = TempFileGuard(tmp_path.clone());
+
+                let write_res = (|| -> Result<(), CryptoError> {
+                    let mut tmp_file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_path)?;
+                    tmp_file.write_all(&seed)?;
+                    tmp_file.sync_all()?;
+                    Ok(())
+                })();
+                seed.zeroize();
+                write_res?;
+
+                match fs::hard_link(&tmp_path, path) {
+                    Ok(()) => Ok(identity),
+                    Err(link_err) if link_err.kind() == ErrorKind::AlreadyExists => {
                         let bytes = fs::read(path)?;
                         Self::decode_secret_bytes(bytes)
                     }
-                    Err(create_err) => {
-                        seed.zeroize();
-                        Err(create_err.into())
-                    }
+                    Err(link_err) => Err(link_err.into()),
                 }
             }
             Err(err) => Err(err.into()),
@@ -132,4 +137,23 @@ pub fn verify_signature(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     };
     let signature = Signature::from_bytes(sig);
     verifying_key.verify_strict(msg, &signature).is_ok()
+}
+
+fn unique_temp_path(parent: &Path, target: &Path) -> PathBuf {
+    let base = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("device_key");
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_suffix: u64 = rand::random();
+    parent.join(format!(".{base}.{pid}.{seq}.{rand_suffix:016x}.tmp"))
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
