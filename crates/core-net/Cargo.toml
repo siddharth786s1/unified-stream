@@ -5,3 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
+core-protocol.workspace = true
+reed-solomon-erasure.workspace = true
+thiserror.workspace = true

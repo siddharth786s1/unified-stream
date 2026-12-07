@@ -26,6 +26,7 @@ core-protocol = { path = "crates/core-protocol" }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 prost = "0.14.6"
 rand = "0.10.4"
+reed-solomon-erasure = "6.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
