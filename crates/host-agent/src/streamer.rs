@@ -85,9 +85,28 @@ pub async fn run_session_streamer(
     session_pipe_name: &str,
     permissions: PermissionFlags,
 ) -> Result<()> {
-    let pipe = ClientOptions::new()
-        .open(session_pipe_name)
-        .with_context(|| format!("failed to connect to session pipe {session_pipe_name}"))?;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0u32;
+    let pipe = loop {
+        match ClientOptions::new().open(session_pipe_name) {
+            Ok(p) => break p,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                ) && attempts < 50 =>
+            {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to connect to session pipe {session_pipe_name}")
+                });
+            }
+        }
+    };
     let (mut pipe_rx, mut pipe_tx) = tokio::io::split(pipe);
 
     let (sink, _vigem_err) = WindowsInputSink::with_optional_vigem();

@@ -15,7 +15,7 @@ use rand::RngExt;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ServerOptions;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use crate::ipc_server::{IpcMessage, IpcResponse};
 use crate::session_mgr::{AgentHandle, AgentSpawnConfig, AgentSpawner, SasInvoker};
@@ -51,6 +51,7 @@ pub struct ActiveAgentSession {
     pub permissions: PermissionFlags,
     pub desktop_name: String,
     pub session_pipe_name: String,
+    pipe_handoff_tx: watch::Sender<String>,
 }
 
 /// State machine owned by `host-service` enforcing zero-idle overhead and 1:1 exclusivity.
@@ -175,6 +176,7 @@ impl HostServiceLoop {
             &format!("desktop={}", self.current_desktop),
         );
 
+        let (pipe_handoff_tx, _) = watch::channel(session_pipe_name.clone());
         self.active_agent = Some(ActiveAgentSession {
             guard,
             handle,
@@ -182,6 +184,7 @@ impl HostServiceLoop {
             permissions,
             desktop_name: self.current_desktop.clone(),
             session_pipe_name,
+            pipe_handoff_tx,
         });
 
         Ok(permissions)
@@ -278,9 +281,10 @@ impl HostServiceLoop {
                 };
 
                 // Active session: cleanly restart host-agent in the new desktop context while
-                // preserving the 1:1 SessionGuard.
-                prev.handle.terminate();
+                // preserving the 1:1 SessionGuard and notifying the active bridge of `next_pipe`.
                 let next_pipe = self.next_session_pipe_name();
+                let _ = prev.pipe_handoff_tx.send(next_pipe.clone());
+                prev.handle.terminate();
                 let cfg = AgentSpawnConfig {
                     agent_exe: self.agent_exe.clone(),
                     session_pipe_name: next_pipe.clone(),
@@ -302,6 +306,7 @@ impl HostServiceLoop {
                             permissions: prev.permissions,
                             desktop_name: normalized,
                             session_pipe_name: next_pipe,
+                            pipe_handoff_tx: prev.pipe_handoff_tx,
                         });
                         IpcResponse::Ok
                     }
@@ -414,14 +419,14 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
             resp.totp_code.as_deref(),
             sig_ok,
         );
-        let pipe_name = guard
+        let handoff = guard
             .active_agent_info()
-            .map(|a| a.session_pipe_name.clone());
-        (res, pipe_name)
+            .map(|a| (a.session_pipe_name.clone(), a.pipe_handoff_tx.subscribe()));
+        (res, handoff)
     };
 
     match spawn_res {
-        (Ok(perms), Some(pipe_name)) => {
+        (Ok(perms), Some((pipe_name, handoff_rx))) => {
             let result = ControlMessage::AuthResult(AuthResult {
                 accepted: true,
                 granted_permissions: perms.bits(),
@@ -435,7 +440,7 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
                 service.lock().await.end_active_session();
                 return;
             }
-            bridge_peer_to_agent(service, conn, remote_pubkey, &pipe_name).await;
+            bridge_peer_to_agent(service, conn, remote_pubkey, pipe_name, handoff_rx).await;
         }
         (Err(err), _) => {
             let result = ControlMessage::AuthResult(AuthResult {
@@ -455,77 +460,108 @@ async fn bridge_peer_to_agent(
     service: Arc<Mutex<HostServiceLoop>>,
     mut conn: PeerConnection,
     remote_pubkey: [u8; 32],
-    pipe_name: &str,
+    initial_pipe_name: String,
+    mut handoff_rx: watch::Receiver<String>,
 ) {
-    let Ok(pipe) = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(pipe_name)
-    else {
-        service.lock().await.end_active_session();
-        return;
-    };
-
-    if tokio::time::timeout(Duration::from_secs(10), pipe.connect())
-        .await
-        .is_err()
-    {
-        service.lock().await.end_active_session();
-        return;
-    }
-
-    let (mut pipe_rx, mut pipe_tx) = tokio::io::split(pipe);
+    let mut current_pipe = initial_pipe_name;
     let mut len_buf = [0u8; 4];
 
-    loop {
-        tokio::select! {
-            peer_item = conn.recv_channel() => {
-                match peer_item {
-                    Ok((ChannelId::Control, payload)) => {
-                        if let Ok(msg) = ControlMessage::decode_prost(&payload) {
-                            match msg {
-                                ControlMessage::Disconnect(_) => break,
-                                ControlMessage::TriggerSas(_) => {
-                                    let guard = service.lock().await;
-                                    let _ = guard.trigger_sas(Some(&remote_pubkey));
+    'outer: loop {
+        let Ok(pipe) = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&current_pipe)
+        else {
+            break 'outer;
+        };
+
+        let connected = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(10), pipe.connect()) => {
+                matches!(res, Ok(Ok(())))
+            }
+            changed = handoff_rx.changed() => {
+                if changed.is_ok() {
+                    current_pipe = handoff_rx.borrow_and_update().clone();
+                    continue 'outer;
+                }
+                false
+            }
+        };
+        if !connected {
+            break 'outer;
+        }
+
+        let (mut pipe_rx, mut pipe_tx) = tokio::io::split(pipe);
+
+        loop {
+            tokio::select! {
+                changed = handoff_rx.changed() => {
+                    if changed.is_ok() {
+                        current_pipe = handoff_rx.borrow_and_update().clone();
+                        continue 'outer;
+                    }
+                    break 'outer;
+                }
+                peer_item = conn.recv_channel() => {
+                    match peer_item {
+                        Ok((ChannelId::Control, payload)) => {
+                            if let Ok(msg) = ControlMessage::decode_prost(&payload) {
+                                match msg {
+                                    ControlMessage::Disconnect(_) => break 'outer,
+                                    ControlMessage::TriggerSas(_) => {
+                                        let guard = service.lock().await;
+                                        let _ = guard.trigger_sas(Some(&remote_pubkey));
+                                    }
+                                    ControlMessage::Ping(p) => {
+                                        let pong = ControlMessage::Pong(core_protocol::Pong {
+                                            timestamp_us: p.timestamp_us,
+                                        });
+                                        let _ = conn.send_channel(ChannelId::Control, &pong.encode_prost()).await;
+                                    }
+                                    _ => {}
                                 }
-                                ControlMessage::Ping(p) => {
-                                    let pong = ControlMessage::Pong(core_protocol::Pong {
-                                        timestamp_us: p.timestamp_us,
-                                    });
-                                    let _ = conn.send_channel(ChannelId::Control, &pong.encode_prost()).await;
-                                }
-                                _ => {}
                             }
                         }
-                    }
-                    Ok((ch, payload)) if payload.len() <= MAX_AGENT_DATA_FRAME_BYTES => {
-                        let total_len = (1 + payload.len()) as u32;
-                        if pipe_tx.write_all(&total_len.to_le_bytes()).await.is_err()
-                            || pipe_tx.write_u8(ch.as_u8()).await.is_err()
-                            || pipe_tx.write_all(&payload).await.is_err()
-                        {
-                            break;
+                        Ok((ch, payload)) if payload.len() <= MAX_AGENT_DATA_FRAME_BYTES => {
+                            let total_len = (1 + payload.len()) as u32;
+                            if pipe_tx.write_all(&total_len.to_le_bytes()).await.is_err()
+                                || pipe_tx.write_u8(ch.as_u8()).await.is_err()
+                                || pipe_tx.write_all(&payload).await.is_err()
+                            {
+                                if handoff_rx.has_changed().unwrap_or(false) {
+                                    current_pipe = handoff_rx.borrow_and_update().clone();
+                                    continue 'outer;
+                                }
+                                break 'outer;
+                            }
                         }
+                        Ok(_) => {}
+                        Err(_) => break 'outer,
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
                 }
-            }
-            read_res = pipe_rx.read_exact(&mut len_buf) => {
-                if read_res.is_err() {
-                    break;
-                }
-                let frame_len = u32::from_le_bytes(len_buf) as usize;
-                if frame_len == 0 || frame_len > MAX_AGENT_DATA_FRAME_BYTES {
-                    break;
-                }
-                let mut frame = vec![0u8; frame_len];
-                if pipe_rx.read_exact(&mut frame).await.is_err() {
-                    break;
-                }
-                if let Ok(ch) = ChannelId::try_from(frame[0]) {
-                    if conn.send_channel(ch, &frame[1..]).await.is_err() {
-                        break;
+                read_res = pipe_rx.read_exact(&mut len_buf) => {
+                    if read_res.is_err() {
+                        if handoff_rx.has_changed().unwrap_or(false) {
+                            current_pipe = handoff_rx.borrow_and_update().clone();
+                            continue 'outer;
+                        }
+                        break 'outer;
+                    }
+                    let frame_len = u32::from_le_bytes(len_buf) as usize;
+                    if frame_len == 0 || frame_len > MAX_AGENT_DATA_FRAME_BYTES {
+                        break 'outer;
+                    }
+                    let mut frame = vec![0u8; frame_len];
+                    if pipe_rx.read_exact(&mut frame).await.is_err() {
+                        if handoff_rx.has_changed().unwrap_or(false) {
+                            current_pipe = handoff_rx.borrow_and_update().clone();
+                            continue 'outer;
+                        }
+                        break 'outer;
+                    }
+                    if let Ok(ch) = ChannelId::try_from(frame[0]) {
+                        if conn.send_channel(ch, &frame[1..]).await.is_err() {
+                            break 'outer;
+                        }
                     }
                 }
             }

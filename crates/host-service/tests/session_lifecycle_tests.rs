@@ -1,13 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use core_crypto::{AuthPolicy, DeviceIdentity, HostStore};
-use core_protocol::PermissionFlags;
+use core_net::{HostLanListener, PeerConnection};
+use core_protocol::{AuthResponse, ChannelId, ControlMessage, PermissionFlags};
 use host_service::ipc_server::{
     encode_ipc_frame, send_ipc_request, IpcMessage, IpcResponse, IpcServer, MAX_IPC_FRAME_BYTES,
 };
-use host_service::service_loop::{HostServiceLoop, SessionConnectError};
+use host_service::service_loop::{handle_incoming_peer, HostServiceLoop, SessionConnectError};
 use host_service::session_mgr::{AgentHandle, AgentSpawnConfig, AgentSpawner, SasInvoker};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,4 +331,156 @@ async fn ipc_named_pipe_status_set_pin_and_bounded_frame_validation() {
     let _ = encode_ipc_frame(&IpcMessage::GetStatus).unwrap();
 
     server_task.abort();
+}
+
+async fn open_agent_pipe_with_retry(
+    pipe_name: &str,
+) -> tokio::net::windows::named_pipe::NamedPipeClient {
+    let mut attempts = 0u32;
+    loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(c) => return c,
+            Err(_) if attempts < 50 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => panic!("failed to open agent pipe {pipe_name}: {err}"),
+        }
+    }
+}
+
+async fn send_agent_pipe_frame(
+    pipe: &mut tokio::net::windows::named_pipe::NamedPipeClient,
+    channel: ChannelId,
+    payload: &[u8],
+) {
+    let total_len = (1 + payload.len()) as u32;
+    pipe.write_all(&total_len.to_le_bytes()).await.unwrap();
+    pipe.write_u8(channel.as_u8()).await.unwrap();
+    pipe.write_all(payload).await.unwrap();
+    pipe.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_changed_preserves_peer_connection_bridge_across_agent_pipe_handoff() {
+    let (svc, state, _dir) = make_service("246810");
+    let host_identity = svc.identity().clone();
+    let svc = Arc::new(tokio::sync::Mutex::new(svc));
+
+    let listener = HostLanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let svc_accept = Arc::clone(&svc);
+    let accept_task = tokio::spawn(async move {
+        let server_conn = listener.accept(&host_identity).await.unwrap();
+        handle_incoming_peer(svc_accept, server_conn).await;
+    });
+
+    let client_identity = DeviceIdentity::generate();
+    let mut client_conn = PeerConnection::connect_direct_lan(addr, &client_identity)
+        .await
+        .unwrap();
+
+    // Perform AuthChallenge -> AuthResponse -> AuthResult over the E2EE tunnel.
+    let (ch, challenge_bytes) = client_conn.recv_channel().await.unwrap();
+    assert_eq!(ch, ChannelId::Control);
+    let ControlMessage::AuthChallenge(challenge) =
+        ControlMessage::decode_prost(&challenge_bytes).unwrap()
+    else {
+        panic!("expected AuthChallenge");
+    };
+    let sig = client_identity.sign(&challenge.nonce);
+    let auth_resp = ControlMessage::AuthResponse(AuthResponse {
+        secret: "246810".to_owned(),
+        totp_code: None,
+        signature: sig.to_vec(),
+    });
+    client_conn
+        .send_channel(ChannelId::Control, &auth_resp.encode_prost())
+        .await
+        .unwrap();
+
+    let (ch, res_bytes) = client_conn.recv_channel().await.unwrap();
+    assert_eq!(ch, ChannelId::Control);
+    let ControlMessage::AuthResult(auth_res) = ControlMessage::decode_prost(&res_bytes).unwrap()
+    else {
+        panic!("expected AuthResult");
+    };
+    assert!(auth_res.accepted);
+
+    // Connect simulated host-agent #1 to the initial session pipe and send a Video frame.
+    let pipe1_name = svc
+        .lock()
+        .await
+        .active_agent_info()
+        .unwrap()
+        .session_pipe_name
+        .clone();
+    let mut agent1_pipe = open_agent_pipe_with_retry(&pipe1_name).await;
+    send_agent_pipe_frame(&mut agent1_pipe, ChannelId::Video, b"frame-default-desktop").await;
+
+    let (ch, v1) = client_conn.recv_channel().await.unwrap();
+    assert_eq!(ch, ChannelId::Video);
+    assert_eq!(v1, b"frame-default-desktop");
+
+    // Trigger DesktopChanged -> bridge must hand off to the new pipe without ending the session.
+    let resp = svc.lock().await.handle_ipc(IpcMessage::DesktopChanged {
+        desktop: "Winlogon".to_owned(),
+    });
+    assert_eq!(resp, IpcResponse::Ok);
+
+    // Old pipe must observe EOF/disconnect, while session remains active (only 1 termination for old agent).
+    let mut eof_buf = [0u8; 1];
+    let eof_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent1_pipe.read(&mut eof_buf),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(eof_res, Ok(0) | Err(_)));
+    assert!(!svc.lock().await.is_idle());
+    assert_eq!(state.lock().unwrap().terminations, 1);
+
+    // Connect simulated host-agent #2 to the new pipe and verify the SAME PeerConnection receives frames.
+    let pipe2_name = svc
+        .lock()
+        .await
+        .active_agent_info()
+        .unwrap()
+        .session_pipe_name
+        .clone();
+    assert_ne!(pipe1_name, pipe2_name);
+    let mut agent2_pipe = open_agent_pipe_with_retry(&pipe2_name).await;
+    send_agent_pipe_frame(
+        &mut agent2_pipe,
+        ChannelId::Video,
+        b"frame-winlogon-desktop",
+    )
+    .await;
+
+    let (ch, v2) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client_conn.recv_channel(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ch, ChannelId::Video);
+    assert_eq!(v2, b"frame-winlogon-desktop");
+
+    // Clean disconnect ends the session and returns to zero-idle state.
+    let disconnect = ControlMessage::Disconnect(core_protocol::Disconnect {
+        reason: "done".to_owned(),
+    });
+    client_conn
+        .send_channel(ChannelId::Control, &disconnect.encode_prost())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), accept_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(svc.lock().await.is_idle());
 }
