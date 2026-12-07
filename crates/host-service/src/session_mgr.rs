@@ -12,16 +12,16 @@ use anyhow::{anyhow, Context, Result};
 use core_protocol::PermissionFlags;
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, HANDLE, HLOCAL, STILL_ACTIVE,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, HANDLE, HLOCAL, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetSecurityDescriptorDacl, SecurityIdentification, TokenPrimary, ACL,
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    TOKEN_ALL_ACCESS,
+    DuplicateTokenEx, GetSecurityDescriptorDacl, SecurityImpersonation, SetTokenInformation,
+    TokenPrimary, TokenSessionId, ACL, DACL_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_ALL_ACCESS,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -31,7 +31,8 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_READOBJECTS, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetExitCodeProcess, TerminateProcess, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
 
@@ -291,6 +292,12 @@ impl AgentHandle for StdChildHandle {
     }
 
     fn terminate(&mut self) {
+        for _ in 0..10 {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -325,9 +332,13 @@ impl AgentHandle for Win32ProcessHandle {
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
-            // SAFETY: `self.handle` is a valid process handle.
+            // SAFETY: `self.handle` is a valid process handle. Give host-agent a brief window
+            // to observe pipe EOF and run `InputDispatcher::release_all()` before forcing exit.
             unsafe {
-                let _ = TerminateProcess(self.handle, 0);
+                if WaitForSingleObject(self.handle, 250) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(self.handle, 0);
+                    let _ = WaitForSingleObject(self.handle, 1000);
+                }
             }
         }
     }
@@ -359,26 +370,54 @@ fn spawn_in_active_session(config: &AgentSpawnConfig) -> Result<Box<dyn AgentHan
     let session_id = active_console_session_id()
         .ok_or_else(|| anyhow!("no active console session available"))?;
 
-    let mut user_token = HANDLE::default();
-    // SAFETY: `WTSQueryUserToken` writes a valid token handle on success.
-    unsafe { WTSQueryUserToken(session_id, &mut user_token) }
-        .with_context(|| format!("WTSQueryUserToken failed for session {session_id}"))?;
-    let _user_token_guard = HandleGuard(user_token);
+    let is_winlogon = config.desktop_name.eq_ignore_ascii_case("Winlogon");
+    let mut source_token = HANDLE::default();
+    let mut adjust_session_id = false;
+
+    if is_winlogon {
+        // `winsta0\Winlogon` has a LocalSystem-only DACL; duplicate the service's own
+        // LocalSystem token and target `session_id` via `TokenSessionId`.
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `source_token` is closed by `_source_guard`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut source_token) }
+            .context("OpenProcessToken failed for Winlogon spawn")?;
+        adjust_session_id = true;
+    } else {
+        // SAFETY: `WTSQueryUserToken` writes a valid token handle on success.
+        if let Err(wts_err) = unsafe { WTSQueryUserToken(session_id, &mut source_token) } {
+            return Err(anyhow!(
+                "WTSQueryUserToken failed for session {session_id}: {wts_err}"
+            ));
+        }
+    }
+    let _source_guard = HandleGuard(source_token);
 
     let mut primary_token = HANDLE::default();
-    // SAFETY: `user_token` is valid; `primary_token` is closed by `_primary_guard`.
+    // SAFETY: `source_token` is valid; `primary_token` is closed by `_primary_guard`.
     unsafe {
         DuplicateTokenEx(
-            user_token,
+            source_token,
             TOKEN_ALL_ACCESS,
             None,
-            SecurityIdentification,
+            SecurityImpersonation,
             TokenPrimary,
             &mut primary_token,
         )
     }
     .context("DuplicateTokenEx failed")?;
     let _primary_guard = HandleGuard(primary_token);
+
+    if adjust_session_id {
+        // SAFETY: `primary_token` is a valid primary token and `session_id` is a `u32`.
+        unsafe {
+            SetTokenInformation(
+                primary_token,
+                TokenSessionId,
+                (&session_id as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .with_context(|| format!("SetTokenInformation(TokenSessionId={session_id}) failed"))?;
+    }
 
     let mut env_block: *mut c_void = std::ptr::null_mut();
     // SAFETY: `primary_token` is a valid primary token.
@@ -428,7 +467,7 @@ fn spawn_in_active_session(config: &AgentSpawnConfig) -> Result<Box<dyn AgentHan
             None,
             None,
             false,
-            CREATE_UNICODE_ENVIRONMENT,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
             Some(env_block),
             None,
             &si,

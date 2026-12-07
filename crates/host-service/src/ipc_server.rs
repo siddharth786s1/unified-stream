@@ -210,17 +210,25 @@ fn create_pipe_instance(
     first: bool,
     restrict_to_admins: bool,
 ) -> Result<NamedPipeServer, IpcError> {
+    let sddl = restrict_to_admins.then_some(ADMIN_ONLY_PIPE_SDDL);
+    create_restricted_pipe_server(pipe_name, first, sddl)
+}
+
+/// Creates a Named Pipe server with `reject_remote_clients(true)` and an optional SDDL DACL.
+pub(crate) fn create_restricted_pipe_server(
+    pipe_name: &str,
+    first: bool,
+    sddl: Option<&str>,
+) -> Result<NamedPipeServer, IpcError> {
     let mut opts = ServerOptions::new();
     opts.first_pipe_instance(first);
+    opts.reject_remote_clients(true);
 
-    if !restrict_to_admins {
+    let Some(sddl) = sddl else {
         return Ok(opts.create(pipe_name)?);
-    }
+    };
 
-    let sddl_wide: Vec<u16> = ADMIN_ONLY_PIPE_SDDL
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
 
     // SAFETY: `sddl_wide` is NUL-terminated UTF-16 and `sd` is freed via `LocalFree` after pipe creation.

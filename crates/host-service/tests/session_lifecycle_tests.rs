@@ -484,3 +484,29 @@ async fn desktop_changed_preserves_peer_connection_bridge_across_agent_pipe_hand
         .unwrap();
     assert!(svc.lock().await.is_idle());
 }
+
+#[test]
+fn stale_session_id_cannot_end_newer_active_session() {
+    let (mut svc, _state, _dir) = make_service("135790");
+    let peer1 = [0x44u8; 32];
+    let peer2 = [0x55u8; 32];
+
+    svc.try_authenticate_and_spawn(peer1, "135790", None, true)
+        .unwrap();
+    let sid1 = svc.active_agent_info().unwrap().session_id;
+    svc.end_active_session();
+
+    svc.try_authenticate_and_spawn(peer2, "135790", None, true)
+        .unwrap();
+    let sid2 = svc.active_agent_info().unwrap().session_id;
+    assert_ne!(sid1, sid2);
+
+    // Calling end_session_if_matches with stale sid1 must not disturb sid2.
+    svc.end_session_if_matches(sid1);
+    assert!(!svc.is_idle());
+    assert_eq!(svc.active_agent_info().unwrap().peer_pubkey, peer2);
+
+    // Calling with sid2 ends it cleanly.
+    svc.end_session_if_matches(sid2);
+    assert!(svc.is_idle());
+}

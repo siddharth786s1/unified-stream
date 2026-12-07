@@ -14,11 +14,14 @@ use core_protocol::{
 use rand::RngExt;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::{watch, Mutex};
 
-use crate::ipc_server::{IpcMessage, IpcResponse};
+use crate::ipc_server::{create_restricted_pipe_server, IpcMessage, IpcResponse};
 use crate::session_mgr::{AgentHandle, AgentSpawnConfig, AgentSpawner, SasInvoker};
+
+/// Restrictive SDDL for the per-session agent pipe in service mode:
+/// `LocalSystem` (`SY`), `Administrators` (`BA`), and `Interactive` user (`IU`).
+const AGENT_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)";
 
 /// Default permissions granted to a newly PIN-authenticated peer if not yet in `HostStore`.
 const DEFAULT_PAIRED_PERMISSIONS: PermissionFlags = PermissionFlags::from_bits_truncate(
@@ -45,6 +48,7 @@ pub enum SessionConnectError {
 
 /// Metadata and RAII guards for the currently active 1:1 session.
 pub struct ActiveAgentSession {
+    pub session_id: u64,
     pub guard: SessionGuard,
     pub handle: Box<dyn AgentHandle>,
     pub peer_pubkey: [u8; 32],
@@ -65,7 +69,8 @@ pub struct HostServiceLoop {
     spawner: Arc<dyn AgentSpawner>,
     sas_invoker: Arc<dyn SasInvoker>,
     agent_exe: PathBuf,
-    pipe_seq: u64,
+    session_seq: u64,
+    restrict_pipes: bool,
 }
 
 impl HostServiceLoop {
@@ -89,8 +94,15 @@ impl HostServiceLoop {
             spawner,
             sas_invoker,
             agent_exe,
-            pipe_seq: 0,
+            session_seq: 0,
+            restrict_pipes: false,
         }
+    }
+
+    /// Configures whether per-session agent Named Pipes apply service-mode SDDL restrictions.
+    pub fn with_restricted_pipes(mut self, restrict: bool) -> Self {
+        self.restrict_pipes = restrict;
+        self
     }
 
     /// Returns `true` when no 1:1 session is active (`active_agent == None`).
@@ -176,8 +188,11 @@ impl HostServiceLoop {
             &format!("desktop={}", self.current_desktop),
         );
 
+        self.session_seq = self.session_seq.wrapping_add(1);
+        let session_id = self.session_seq;
         let (pipe_handoff_tx, _) = watch::channel(session_pipe_name.clone());
         self.active_agent = Some(ActiveAgentSession {
+            session_id,
             guard,
             handle,
             peer_pubkey,
@@ -200,6 +215,18 @@ impl HostServiceLoop {
                 "terminated",
             );
             drop(active.guard);
+        }
+    }
+
+    /// Ends the active session only if its `session_id` matches, preventing stale tasks from
+    /// tearing down a newer session.
+    pub fn end_session_if_matches(&mut self, session_id: u64) {
+        if self
+            .active_agent
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+        {
+            self.end_active_session();
         }
     }
 
@@ -281,10 +308,9 @@ impl HostServiceLoop {
                 };
 
                 // Active session: cleanly restart host-agent in the new desktop context while
-                // preserving the 1:1 SessionGuard and notifying the active bridge of `next_pipe`.
-                let next_pipe = self.next_session_pipe_name();
-                let _ = prev.pipe_handoff_tx.send(next_pipe.clone());
+                // preserving the 1:1 SessionGuard. Notify the active bridge only after spawn succeeds.
                 prev.handle.terminate();
+                let next_pipe = self.next_session_pipe_name();
                 let cfg = AgentSpawnConfig {
                     agent_exe: self.agent_exe.clone(),
                     session_pipe_name: next_pipe.clone(),
@@ -294,12 +320,14 @@ impl HostServiceLoop {
                 };
                 match self.spawner.spawn(&cfg) {
                     Ok(handle) => {
+                        let _ = prev.pipe_handoff_tx.send(next_pipe.clone());
                         let _ = self.store.record_audit_event(
                             Some(&prev.peer_pubkey),
                             "desktop_changed",
                             &format!("restarted agent in desktop={normalized}"),
                         );
                         self.active_agent = Some(ActiveAgentSession {
+                            session_id: prev.session_id,
                             guard: prev.guard,
                             handle,
                             peer_pubkey: prev.peer_pubkey,
@@ -311,6 +339,7 @@ impl HostServiceLoop {
                         IpcResponse::Ok
                     }
                     Err(err) => {
+                        drop(prev.pipe_handoff_tx);
                         drop(prev.guard);
                         IpcResponse::Error {
                             message: format!("failed to restart agent in {normalized}: {err}"),
@@ -322,12 +351,8 @@ impl HostServiceLoop {
     }
 
     fn next_session_pipe_name(&mut self) -> String {
-        self.pipe_seq = self.pipe_seq.wrapping_add(1);
-        format!(
-            r"\\.\pipe\UnifiedStreamAgent-{}-{}",
-            std::process::id(),
-            self.pipe_seq
-        )
+        let token: u128 = rand::rng().random();
+        format!(r"\\.\pipe\UnifiedStreamAgent-{token:032x}")
     }
 }
 
@@ -419,14 +444,19 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
             resp.totp_code.as_deref(),
             sig_ok,
         );
-        let handoff = guard
-            .active_agent_info()
-            .map(|a| (a.session_pipe_name.clone(), a.pipe_handoff_tx.subscribe()));
-        (res, handoff)
+        let restrict_pipes = guard.restrict_pipes;
+        let handoff = guard.active_agent_info().map(|a| {
+            (
+                a.session_id,
+                a.session_pipe_name.clone(),
+                a.pipe_handoff_tx.subscribe(),
+            )
+        });
+        (res, restrict_pipes, handoff)
     };
 
     match spawn_res {
-        (Ok(perms), Some((pipe_name, handoff_rx))) => {
+        (Ok(perms), restrict_pipes, Some((session_id, pipe_name, handoff_rx))) => {
             let result = ControlMessage::AuthResult(AuthResult {
                 accepted: true,
                 granted_permissions: perms.bits(),
@@ -437,12 +467,21 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
                 .await
                 .is_err()
             {
-                service.lock().await.end_active_session();
+                service.lock().await.end_session_if_matches(session_id);
                 return;
             }
-            bridge_peer_to_agent(service, conn, remote_pubkey, pipe_name, handoff_rx).await;
+            bridge_peer_to_agent(
+                service,
+                conn,
+                remote_pubkey,
+                session_id,
+                pipe_name,
+                handoff_rx,
+                restrict_pipes,
+            )
+            .await;
         }
-        (Err(err), _) => {
+        (Err(err), _, _) => {
             let result = ControlMessage::AuthResult(AuthResult {
                 accepted: false,
                 granted_permissions: 0,
@@ -460,17 +499,17 @@ async fn bridge_peer_to_agent(
     service: Arc<Mutex<HostServiceLoop>>,
     mut conn: PeerConnection,
     remote_pubkey: [u8; 32],
+    session_id: u64,
     initial_pipe_name: String,
     mut handoff_rx: watch::Receiver<String>,
+    restrict_pipes: bool,
 ) {
     let mut current_pipe = initial_pipe_name;
     let mut len_buf = [0u8; 4];
+    let agent_sddl = restrict_pipes.then_some(AGENT_PIPE_SDDL);
 
     'outer: loop {
-        let Ok(pipe) = ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(&current_pipe)
-        else {
+        let Ok(pipe) = create_restricted_pipe_server(&current_pipe, true, agent_sddl) else {
             break 'outer;
         };
 
@@ -568,5 +607,5 @@ async fn bridge_peer_to_agent(
         }
     }
 
-    service.lock().await.end_active_session();
+    service.lock().await.end_session_if_matches(session_id);
 }

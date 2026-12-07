@@ -160,14 +160,17 @@ async fn run_service_runtime(
 
     let spawner = Arc::new(WindowsAgentSpawner::new(console_mode));
     let sas = Arc::new(Win32SasInvoker);
-    let service = Arc::new(Mutex::new(HostServiceLoop::new(
-        identity.clone(),
-        store,
-        auth_policy,
-        spawner,
-        sas,
-        cfg.data_dir.clone(),
-    )));
+    let service = Arc::new(Mutex::new(
+        HostServiceLoop::new(
+            identity.clone(),
+            store,
+            auth_policy,
+            spawner,
+            sas,
+            cfg.data_dir.clone(),
+        )
+        .with_restricted_pipes(!console_mode),
+    ));
 
     let ipc_server = IpcServer::bind(&cfg.pipe_name, !console_mode)?;
     let ipc_svc = Arc::clone(&service);

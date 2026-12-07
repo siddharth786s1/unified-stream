@@ -95,10 +95,10 @@ pub async fn run_session_streamer(
                 if matches!(
                     err.raw_os_error(),
                     Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
-                ) && attempts < 50 =>
+                ) && attempts < 100 =>
             {
                 attempts += 1;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -136,12 +136,14 @@ pub async fn run_session_streamer(
 
     let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
     let mut len_buf = [0u8; 4];
+    let mut video_active = view_allowed;
 
     loop {
         tokio::select! {
-            maybe_frame = video_rx.recv() => {
+            maybe_frame = video_rx.recv(), if video_active => {
                 let Some(encoded) = maybe_frame else {
-                    break;
+                    video_active = false;
+                    continue;
                 };
                 if write_agent_frame(&mut pipe_tx, ChannelId::Video, &encoded).await.is_err() {
                     break;
@@ -188,6 +190,7 @@ pub async fn run_session_streamer(
     }
 
     capture_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(video_rx);
     router.release_all();
     if let Some(handle) = capture_thread {
         let _ = handle.join();
@@ -211,8 +214,14 @@ fn capture_encode_loop(
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let Ok(mut capturer) = DxgiCapturer::new(0) else {
-        return;
+    let mut capturer = loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        match DxgiCapturer::new(0) {
+            Ok(c) => break c,
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
     };
     let mut encoder: Option<(u32, u32, VideoEncoder)> = None;
 
