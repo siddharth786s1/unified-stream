@@ -21,6 +21,7 @@ pub const FEC_SHARD_HEADER_LEN: usize = 21;
 const FLAG_IDR: u8 = 1 << 0;
 const VALID_FLAGS_MASK: u8 = FLAG_IDR;
 const GF256_MAX_SHARDS: usize = 256;
+const MAX_BLOCKS_PER_FRAME: u16 = 512;
 const MIN_COMPLETED_HISTORY: usize = 256;
 
 /// Single encoded Reed-Solomon shard belonging to a video frame block.
@@ -91,6 +92,7 @@ impl FecShard {
             )));
         }
         validate_shard_geometry(
+            orig_len,
             data_shards as usize,
             parity_shards as usize,
             shard_idx as usize,
@@ -188,12 +190,15 @@ impl FecPacketizer {
             payload.chunks(block_capacity).collect()
         };
 
-        let block_count = u16::try_from(blocks.len()).map_err(|_| {
-            NetError::InvalidFecParameters(format!(
-                "frame requires {} FEC blocks, exceeding u16::MAX",
-                blocks.len()
-            ))
-        })?;
+        let block_count = u16::try_from(blocks.len())
+            .ok()
+            .filter(|&count| count <= MAX_BLOCKS_PER_FRAME)
+            .ok_or_else(|| {
+                NetError::InvalidFecParameters(format!(
+                    "frame requires {} FEC blocks, exceeding maximum {MAX_BLOCKS_PER_FRAME}",
+                    blocks.len()
+                ))
+            })?;
 
         let total_shards = data_shards + parity_shards;
         let data_shards_u16 = data_shards as u16;
@@ -323,6 +328,7 @@ impl FecReassembler {
         let parity_shards = shard.parity_shards as usize;
         let shard_idx = shard.shard_idx as usize;
         if validate_shard_geometry(
+            shard.orig_len,
             data_shards,
             parity_shards,
             shard_idx,
@@ -485,6 +491,7 @@ fn build_codec(data_shards: usize, parity_shards: usize) -> Result<ReedSolomon, 
 }
 
 fn validate_shard_geometry(
+    orig_len: u32,
     data_shards: usize,
     parity_shards: usize,
     shard_idx: usize,
@@ -510,9 +517,22 @@ fn validate_shard_geometry(
             "shard_idx ({shard_idx}) out of bounds for {total_shards} total shards"
         ));
     }
-    if block_count == 0 || block_idx >= block_count {
+    if block_count == 0 || block_count > MAX_BLOCKS_PER_FRAME || block_idx >= block_count {
         return Err(format!(
-            "block_idx ({block_idx}) out of bounds for block_count ({block_count})"
+            "block_idx ({block_idx}) / block_count ({block_count}) out of bounds (max {MAX_BLOCKS_PER_FRAME})"
+        ));
+    }
+    let Some(block_capacity) = data_shards.checked_mul(MAX_SHARD_DATA_BYTES) else {
+        return Err("FEC block capacity overflow".into());
+    };
+    let expected_blocks = if orig_len == 0 {
+        1
+    } else {
+        (orig_len as usize).div_ceil(block_capacity)
+    };
+    if block_count as usize != expected_blocks {
+        return Err(format!(
+            "block_count ({block_count}) does not match expected {expected_blocks} for orig_len ({orig_len}) and data_shards ({data_shards})"
         ));
     }
     if data_len == 0 {

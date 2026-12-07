@@ -416,3 +416,38 @@ fn arq_ignores_stale_acks_has_no_cwnd_cap_and_encodes_wire_header() {
     assert_eq!(hdr.seq, seqs[50]);
     assert_eq!(hdr.payload_len as usize, pkt.payload.len());
 }
+
+#[test]
+fn fec_rejects_forged_block_count_and_orig_len_mismatch() {
+    let forged = FecShard {
+        frame_id: 777,
+        is_idr: true,
+        orig_len: 1,
+        block_idx: 0,
+        block_count: u16::MAX,
+        shard_idx: 0,
+        data_shards: 200,
+        parity_shards: 56,
+        data: vec![0xAA],
+    };
+
+    let wire = forged.encode();
+    assert!(matches!(
+        FecShard::decode(&wire),
+        Err(NetError::MalformedPacket(_))
+    ));
+
+    // Also verify push_shard rejects it safely without allocating or evicting valid inflight frames.
+    let valid_payload = b"valid-frame-payload";
+    let valid_shards = FecPacketizer::split_frame(1, false, valid_payload, 4, 2);
+    let mut rx = FecReassembler::new(1);
+    assert!(rx.push_shard(valid_shards[0].clone()).is_none());
+    assert!(rx.push_shard(forged).is_none());
+
+    let mut out = None;
+    for shard in valid_shards.into_iter().skip(1) {
+        out = rx.push_shard(shard).or(out);
+    }
+    let reassembled = out.expect("valid inflight frame must not be evicted by forged shard");
+    assert_eq!(reassembled.payload, valid_payload);
+}
