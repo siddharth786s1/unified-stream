@@ -214,6 +214,19 @@ fn capture_encode_loop(
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    if std::env::var_os("UNIFIED_STREAM_SYNTHETIC_VIDEO").is_some() {
+        let mut seq: u64 = 0;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let payload = format!("SYNTHETIC_FRAME_{seq:06}").into_bytes();
+            if video_tx.blocking_send(payload).is_err() {
+                break;
+            }
+            seq = seq.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        return;
+    }
+
     let mut capturer = loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;

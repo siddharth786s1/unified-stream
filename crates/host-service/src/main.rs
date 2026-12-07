@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use core_crypto::{AuthPolicy, DeviceIdentity, HostStore};
-use core_net::HostLanListener;
+use core_net::{HostLanListener, HostSignalRunner};
+use core_protocol::PeerId;
 use host_service::ipc_server::{IpcMessage, IpcServer, DEFAULT_IPC_PIPE_NAME};
 use host_service::service_loop::{handle_incoming_peer, HostServiceLoop};
 use host_service::session_mgr::{
@@ -31,6 +32,9 @@ struct CliConfig {
     pipe_name: String,
     lan_port: u16,
     pin: Option<String>,
+    signal_url: Option<String>,
+    pinned_key: [u8; 32],
+    peer_id: Option<String>,
 }
 
 impl CliConfig {
@@ -41,6 +45,9 @@ impl CliConfig {
         let mut pipe_name = DEFAULT_IPC_PIPE_NAME.to_owned();
         let mut lan_port = 0u16;
         let mut pin = None;
+        let mut signal_url = None;
+        let mut pinned_key = [0u8; 32];
+        let mut peer_id = None;
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -65,6 +72,19 @@ impl CliConfig {
                 "--pin" => {
                     pin = args.next();
                 }
+                "--signal-url" => {
+                    signal_url = args.next();
+                }
+                "--pinned-key" => {
+                    if let Some(hex) = args.next() {
+                        if let Some(decoded) = decode_hex_32(&hex) {
+                            pinned_key = decoded;
+                        }
+                    }
+                }
+                "--peer-id" => {
+                    peer_id = args.next();
+                }
                 _ => {}
             }
         }
@@ -75,8 +95,23 @@ impl CliConfig {
             pipe_name,
             lan_port,
             pin,
+            signal_url,
+            pinned_key,
+            peer_id,
         }
     }
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 define_windows_service!(ffi_service_main, windows_service_main);
@@ -196,6 +231,45 @@ async fn run_service_runtime(
         }
     });
 
+    let signal_task = cfg.signal_url.clone().map(|signal_url| {
+        let sig_svc = Arc::clone(&service);
+        let sig_identity = identity.clone();
+        let pinned_key = cfg.pinned_key;
+        let requested_peer = cfg
+            .peer_id
+            .as_deref()
+            .and_then(|s| PeerId::parse(s).ok())
+            .unwrap_or_else(PeerId::default_literal);
+        tokio::spawn(async move {
+            let mut active_peer_id = requested_peer;
+            loop {
+                let runner_res = HostSignalRunner::connect(
+                    &signal_url,
+                    &pinned_key,
+                    active_peer_id.clone(),
+                    sig_identity.clone(),
+                    "default".to_owned(),
+                )
+                .await;
+                let mut runner = match runner_res {
+                    Ok(r) => r,
+                    Err(_) => {
+                        // On conflict or transient error, fall back to deterministic "0021-XXXXXX".
+                        active_peer_id = sig_identity.peer_id();
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                };
+                while let Ok(conn) = runner.accept_next().await {
+                    let svc = Arc::clone(&sig_svc);
+                    tokio::spawn(async move {
+                        handle_incoming_peer(svc, conn).await;
+                    });
+                }
+            }
+        })
+    });
+
     let mut poll_tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
@@ -222,6 +296,9 @@ async fn run_service_runtime(
 
     ipc_task.abort();
     lan_task.abort();
+    if let Some(sig_task) = signal_task {
+        sig_task.abort();
+    }
     service.lock().await.end_active_session();
     Ok(())
 }

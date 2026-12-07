@@ -13,6 +13,29 @@ members = [
     "apps/desktop-ui/src-tauri",
 ]
 
+[package]
+name = "unified-stream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+client-core = { path = "crates/client-core" }
+core-crypto.workspace = true
+core-media = { path = "crates/core-media" }
+core-net = { path = "crates/core-net" }
+core-protocol.workspace = true
+host-service = { path = "crates/host-service" }
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+signal-relay = { path = "crates/signal-relay" }
+tempfile = "3"
+tokio.workspace = true
+tokio-rustls.workspace = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
