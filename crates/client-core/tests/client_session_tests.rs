@@ -94,16 +94,21 @@ fn hotkey_tracker_detects_ctrl_alt_shift_q_only_when_all_modifiers_held() {
     let mut tracker = HotkeyTracker::default();
     assert!(!tracker.on_key_q(true));
 
-    tracker.set_ctrl(true);
-    tracker.set_alt(true);
+    tracker.set_ctrl_left(true);
+    tracker.set_alt_left(true);
     assert!(!tracker.on_key_q(true));
 
-    tracker.set_shift(true);
+    tracker.set_shift_left(true);
     assert!(tracker.on_key_q(true));
 
-    // Releasing Q or any modifier stops triggering.
+    // Holding both left and right Ctrl, then releasing left Ctrl, keeps combo active.
+    tracker.set_ctrl_right(true);
+    tracker.set_ctrl_left(false);
+    assert!(tracker.on_key_q(true));
+
+    // Releasing Q or resetting on focus loss clears the combo.
     assert!(!tracker.on_key_q(false));
-    tracker.set_alt(false);
+    tracker.reset();
     assert!(!tracker.on_key_q(true));
 }
 
@@ -247,20 +252,20 @@ async fn client_session_handshake_stats_telemetry_and_clean_disconnect() {
         .await
     });
 
-    // Wait until at least 3 synthetic frames are presented, then trigger escape hotkey disconnect.
+    // Wait until at least 3 synthetic frames are presented and stats_tick reports fps > 0.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if presented_frames.lock().unwrap().len() >= 3 {
+            let frames_ok = presented_frames.lock().unwrap().len() >= 3;
+            let stats_ok = stats_log.lock().unwrap().iter().any(|s| s.fps > 0.0);
+            if frames_ok && stats_ok {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("timed out waiting for synthetic frames");
+    .expect("timed out waiting for synthetic frames and stats tick");
 
-    // Allow a brief window for stats tick / Ping-Pong before disconnecting.
-    tokio::time::sleep(Duration::from_millis(60)).await;
     cmd_tx.send(ClientCommand::Disconnect).unwrap();
 
     let final_stats = session_task.await.unwrap().unwrap();
@@ -365,4 +370,61 @@ async fn client_session_reports_host_busy_and_auth_rejected() {
     .unwrap_err();
     reject_host.await.unwrap();
     assert!(matches!(err2, ClientError::AuthRejected(_)));
+}
+
+#[tokio::test]
+async fn client_session_cancels_during_auth_handshake_on_disconnect() {
+    let host_identity = DeviceIdentity::generate();
+    let client_identity = DeviceIdentity::generate();
+
+    let listener = HostLanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Host accepts connection but stalls before sending AuthChallenge.
+    let stalled_host = tokio::spawn(async move {
+        let mut conn = listener.accept(&host_identity).await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), conn.recv_channel()).await;
+        if let Ok(Ok((ChannelId::Control, payload))) = res {
+            if let Ok(ControlMessage::Disconnect(_)) = ControlMessage::decode_prost(&payload) {
+                return true;
+            }
+        }
+        false
+    });
+
+    let cfg = base_config(Some(addr));
+    let auth = ClientAuth {
+        identity: client_identity,
+        secret: "123456".to_owned(),
+        totp_code: None,
+    };
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+    let session_task = tokio::spawn(async move {
+        ClientSession::connect_and_run_headless(
+            &cfg,
+            &auth,
+            RecordingPresenter::default(),
+            MockDecoder,
+            cmd_rx,
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cmd_tx.send(ClientCommand::Disconnect).unwrap();
+
+    // Must cancel immediately (well under the 15s HANDSHAKE_TIMEOUT).
+    let res = tokio::time::timeout(Duration::from_secs(2), session_task)
+        .await
+        .expect("connect_and_run_headless did not cancel promptly")
+        .unwrap();
+    assert!(res.is_ok());
+    assert!(
+        stalled_host.await.unwrap(),
+        "host should receive flushed Disconnect on auth cancellation"
+    );
 }

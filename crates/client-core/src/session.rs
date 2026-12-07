@@ -138,32 +138,67 @@ impl FrameDecoder for VideoDecoder {
 /// Tracks modifier state for the `Ctrl+Alt+Shift+Q` escape/disconnect hotkey.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HotkeyTracker {
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
+    ctrl_left: bool,
+    ctrl_right: bool,
+    alt_left: bool,
+    alt_right: bool,
+    shift_left: bool,
+    shift_right: bool,
 }
 
 impl HotkeyTracker {
-    pub fn set_ctrl(&mut self, down: bool) {
-        self.ctrl = down;
+    pub fn set_ctrl_left(&mut self, down: bool) {
+        self.ctrl_left = down;
     }
 
-    pub fn set_alt(&mut self, down: bool) {
-        self.alt = down;
+    pub fn set_ctrl_right(&mut self, down: bool) {
+        self.ctrl_right = down;
     }
 
-    pub fn set_shift(&mut self, down: bool) {
-        self.shift = down;
+    pub fn set_alt_left(&mut self, down: bool) {
+        self.alt_left = down;
+    }
+
+    pub fn set_alt_right(&mut self, down: bool) {
+        self.alt_right = down;
+    }
+
+    pub fn set_shift_left(&mut self, down: bool) {
+        self.shift_left = down;
+    }
+
+    pub fn set_shift_right(&mut self, down: bool) {
+        self.shift_right = down;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 
     /// Returns `true` when `Ctrl`, `Alt`, and `Shift` are all currently held.
     pub fn is_escape_combo(&self) -> bool {
-        self.ctrl && self.alt && self.shift
+        (self.ctrl_left || self.ctrl_right)
+            && (self.alt_left || self.alt_right)
+            && (self.shift_left || self.shift_right)
     }
 
     /// Returns `true` if pressing `Q` triggers the `Ctrl+Alt+Shift+Q` disconnect hotkey.
     pub fn on_key_q(&self, down: bool) -> bool {
         down && self.is_escape_combo()
+    }
+}
+
+struct GamepadPollerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GamepadPollerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -228,30 +263,51 @@ impl ClientSession {
     {
         cfg.validate()?;
 
-        let mut conn = match cfg.direct_addr {
-            Some(addr) => PeerConnection::connect_direct_lan(addr, &auth.identity).await?,
-            None => {
-                PeerConnection::connect_via_signal(
-                    &cfg.signal_url,
-                    &cfg.pinned_server_key,
-                    &cfg.target_peer,
-                    &auth.identity,
-                )
-                .await?
+        let mut conn = tokio::select! {
+            res = connect_peer(cfg, &auth.identity) => res?,
+            () = wait_for_disconnect(&mut cmd_rx) => {
+                return Ok(SessionStats {
+                    fps: 0.0,
+                    rtt_ms: 0.0,
+                    transport: TransportMode::LanDirect,
+                    fec_recovered: 0,
+                });
             }
         };
 
-        let permissions = perform_auth_handshake(&mut conn, auth).await?;
+        let permissions = tokio::select! {
+            res = perform_auth_handshake(&mut conn, auth) => match res {
+                Ok(perms) => perms,
+                Err(err) => {
+                    conn.close().await;
+                    return Err(err);
+                }
+            },
+            () = wait_for_disconnect(&mut cmd_rx) => {
+                send_disconnect(&conn, "client requested disconnect").await;
+                let transport = conn.mode();
+                conn.close().await;
+                return Ok(SessionStats {
+                    fps: 0.0,
+                    rtt_ms: 0.0,
+                    transport,
+                    fec_recovered: 0,
+                });
+            }
+        };
         let transport = conn.mode();
 
         let stop_gamepad = Arc::new(AtomicBool::new(false));
         let (gamepad_tx, mut gamepad_rx) = mpsc::unbounded_channel();
-        let gamepad_thread = if permissions.contains(PermissionFlags::GAMEPAD) {
-            Some(spawn_gamepad_poller(
-                0,
-                gamepad_tx,
-                Arc::clone(&stop_gamepad),
-            ))
+        let gamepad_guard = if permissions.contains(PermissionFlags::GAMEPAD) {
+            Some(GamepadPollerGuard {
+                stop: Arc::clone(&stop_gamepad),
+                handle: Some(spawn_gamepad_poller(
+                    0,
+                    gamepad_tx,
+                    Arc::clone(&stop_gamepad),
+                )),
+            })
         } else {
             drop(gamepad_tx);
             None
@@ -260,7 +316,6 @@ impl ClientSession {
         let session_start = Instant::now();
         let mut window_start = Instant::now();
         let mut frames_in_window: u64 = 0;
-        let mut total_frames: u64 = 0;
         let mut last_stats = SessionStats {
             fps: 0.0,
             rtt_ms: 0.0,
@@ -300,7 +355,7 @@ impl ClientSession {
                         }
                     }
                 }
-                maybe_gp = gamepad_rx.recv(), if gamepad_thread.is_some() => {
+                maybe_gp = gamepad_rx.recv(), if gamepad_guard.is_some() => {
                     if let Some(ev) = maybe_gp {
                         if let Ok(bytes) = serde_json::to_vec(&ev) {
                             if let Err(err) = conn.send_channel(ChannelId::Input, &bytes).await {
@@ -328,19 +383,23 @@ impl ClientSession {
                 pkt = conn.recv_channel() => {
                     match pkt {
                         Ok((ChannelId::Video, payload)) => {
-                            let decoded = decoder.decode_frames(&payload)?;
-                            for frame in decoded {
-                                presenter.present_bgra(frame.width, frame.height, &frame.bgra)?;
-                                frames_in_window += 1;
-                                total_frames += 1;
-                            }
-                            let elapsed = window_start.elapsed().as_secs_f32().max(0.001);
-                            last_stats.fps = if frames_in_window > 0 {
-                                frames_in_window as f32 / elapsed
-                            } else {
-                                total_frames as f32 / session_start.elapsed().as_secs_f32().max(0.001)
+                            let decoded = match decoder.decode_frames(&payload) {
+                                Ok(frames) => frames,
+                                Err(err) => {
+                                    exit_result = Err(err);
+                                    break;
+                                }
                             };
-                            on_stats(last_stats);
+                            for frame in decoded {
+                                if let Err(err) = presenter.present_bgra(frame.width, frame.height, &frame.bgra) {
+                                    exit_result = Err(err);
+                                    break;
+                                }
+                                frames_in_window += 1;
+                            }
+                            if exit_result.is_err() {
+                                break;
+                            }
                         }
                         Ok((ChannelId::Control, payload)) => {
                             if let Ok(msg) = ControlMessage::decode_prost(&payload) {
@@ -368,13 +427,38 @@ impl ClientSession {
             }
         }
 
-        stop_gamepad.store(true, Ordering::Relaxed);
         drop(gamepad_rx);
-        if let Some(handle) = gamepad_thread {
-            let _ = handle.join();
-        }
+        drop(gamepad_guard);
+        conn.close().await;
 
         exit_result.map(|()| last_stats)
+    }
+}
+
+async fn connect_peer(
+    cfg: &StreamConfig,
+    identity: &DeviceIdentity,
+) -> Result<PeerConnection, ClientError> {
+    match cfg.direct_addr {
+        Some(addr) => PeerConnection::connect_direct_lan(addr, identity)
+            .await
+            .map_err(ClientError::from),
+        None => PeerConnection::connect_via_signal(
+            &cfg.signal_url,
+            &cfg.pinned_server_key,
+            &cfg.target_peer,
+            identity,
+        )
+        .await
+        .map_err(ClientError::from),
+    }
+}
+
+async fn wait_for_disconnect(cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>) {
+    while let Some(cmd) = cmd_rx.recv().await {
+        if matches!(cmd, ClientCommand::Disconnect) {
+            break;
+        }
     }
 }
 
@@ -461,7 +545,7 @@ async fn send_disconnect(conn: &PeerConnection, reason: &str) {
 
 #[derive(Debug)]
 enum SessionWake {
-    Finished(Result<(), String>),
+    Finished(Result<(), ClientError>),
 }
 
 struct ClientApp {
@@ -569,11 +653,10 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                             cmd_rx,
                             on_stats,
                         ))
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
+                        .map(|_| ()),
+                    Err(e) => Err(ClientError::Window(e.to_string())),
                 },
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(ClientError::Media(e)),
             };
             let _ = proxy.send_event(SessionWake::Finished(outcome));
         }));
@@ -582,8 +665,8 @@ impl ApplicationHandler<SessionWake> for ClientApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionWake) {
         match event {
             SessionWake::Finished(res) => {
-                if let Err(msg) = res {
-                    self.result = Err(ClientError::Window(msg));
+                if let Err(err) = res {
+                    self.result = Err(err);
                 }
                 if let Some(window) = &self.window {
                     unlock_cursor(window);
@@ -603,6 +686,9 @@ impl ApplicationHandler<SessionWake> for ClientApp {
             WindowEvent::CloseRequested => self.trigger_disconnect(event_loop),
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                if !focused {
+                    self.hotkeys.reset();
+                }
                 if let Some(window) = &self.window {
                     if focused {
                         lock_cursor(window, self.hwnd);
@@ -617,9 +703,12 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                 let down = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
-                        KeyCode::ControlLeft | KeyCode::ControlRight => self.hotkeys.set_ctrl(down),
-                        KeyCode::AltLeft | KeyCode::AltRight => self.hotkeys.set_alt(down),
-                        KeyCode::ShiftLeft | KeyCode::ShiftRight => self.hotkeys.set_shift(down),
+                        KeyCode::ControlLeft => self.hotkeys.set_ctrl_left(down),
+                        KeyCode::ControlRight => self.hotkeys.set_ctrl_right(down),
+                        KeyCode::AltLeft => self.hotkeys.set_alt_left(down),
+                        KeyCode::AltRight => self.hotkeys.set_alt_right(down),
+                        KeyCode::ShiftLeft => self.hotkeys.set_shift_left(down),
+                        KeyCode::ShiftRight => self.hotkeys.set_shift_right(down),
                         KeyCode::KeyQ if self.hotkeys.on_key_q(down) => {
                             self.trigger_disconnect(event_loop);
                             return;

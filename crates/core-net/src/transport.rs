@@ -300,6 +300,14 @@ impl PeerConnection {
         self.remote_pubkey
     }
 
+    /// Drops the outbound sender so queued packets flush through the mux task,
+    /// then awaits task completion (bounded by a short timeout) before tearing down.
+    pub async fn close(self) {
+        let Self { tx, _task, .. } = self;
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_millis(250), _task).await;
+    }
+
     async fn from_udp_initiator(
         sock: UdpSocket,
         identity: &DeviceIdentity,
