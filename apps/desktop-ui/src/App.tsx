@@ -57,9 +57,17 @@ export function App() {
       unlistenStats = fn;
     });
 
+    let unlistenError: (() => void) | undefined;
+    void listen<string>("client-error", (event) => {
+      setErrorMsg(event.payload);
+    }).then((fn) => {
+      unlistenError = fn;
+    });
+
     return () => {
       clearInterval(timer);
       if (unlistenStats) unlistenStats();
+      if (unlistenError) unlistenError();
     };
   }, [refreshStatus]);
 

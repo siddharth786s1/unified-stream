@@ -242,6 +242,7 @@ async fn run_service_runtime(
             .unwrap_or_else(PeerId::default_literal);
         tokio::spawn(async move {
             let mut active_peer_id = requested_peer;
+            let mut backoff_ms: u64 = 250;
             loop {
                 let runner_res = HostSignalRunner::connect(
                     &signal_url,
@@ -252,20 +253,33 @@ async fn run_service_runtime(
                 )
                 .await;
                 let mut runner = match runner_res {
-                    Ok(r) => r,
-                    Err(_) => {
-                        // On conflict or transient error, fall back to deterministic "0021-XXXXXX".
+                    Ok(r) => {
+                        backoff_ms = 250;
+                        r
+                    }
+                    Err(core_net::NetError::Signaling(ref msg))
+                        if msg.contains("peer_id conflict") =>
+                    {
                         active_peer_id = sig_identity.peer_id();
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                        continue;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5000);
                         continue;
                     }
                 };
                 while let Ok(conn) = runner.accept_next().await {
+                    backoff_ms = 250;
                     let svc = Arc::clone(&sig_svc);
                     tokio::spawn(async move {
                         handle_incoming_peer(svc, conn).await;
                     });
                 }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5000);
             }
         })
     });

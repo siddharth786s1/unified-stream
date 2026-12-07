@@ -84,6 +84,38 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn ensure_bin(name: &str) -> PathBuf {
+    let existing = target_bin(name);
+    if existing.exists() {
+        return existing;
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .arg("build")
+        .arg("--bin")
+        .arg(name);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
+    }
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke cargo build --bin {name}: {e}"));
+    assert!(
+        status.success(),
+        "cargo build --bin {name} failed with {status}"
+    );
+
+    let built = target_bin(name);
+    assert!(
+        built.exists(),
+        "{name}.exe still not found at {} after cargo build",
+        built.display()
+    );
+    built
+}
+
 fn target_bin(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
@@ -121,18 +153,8 @@ async fn e2e_loopback_smoke_signal_host_client_and_idle_cleanup() {
     let pipe_name = format!(r"\\.\pipe\UnifiedStreamSmoke-{pipe_token:016x}");
     let pin_code = "424242";
 
-    let host_exe = target_bin("host-service");
-    assert!(
-        host_exe.exists(),
-        "host-service.exe not found at {}",
-        host_exe.display()
-    );
-    let agent_exe = target_bin("host-agent");
-    assert!(
-        agent_exe.exists(),
-        "host-agent.exe not found at {}",
-        agent_exe.display()
-    );
+    let host_exe = ensure_bin("host-service");
+    let _agent_exe = ensure_bin("host-agent");
 
     let child = Command::new(&host_exe)
         .arg("--console")

@@ -215,7 +215,13 @@ impl ClientSession {
     ) -> Result<(), ClientError> {
         cfg.validate()?;
 
-        let event_loop = EventLoop::<SessionWake>::with_user_event()
+        let mut builder = EventLoop::<SessionWake>::with_user_event();
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        }
+        let event_loop = builder
             .build()
             .map_err(|e| ClientError::Window(e.to_string()))?;
         let proxy = event_loop.create_proxy();
