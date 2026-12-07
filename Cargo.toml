@@ -20,17 +20,29 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+anyhow = "1.0.105"
 argon2 = { version = "0.6.0", features = ["zeroize"] }
+axum = { version = "0.8.9", features = ["ws"] }
 bytes = "1.12.2"
+core-crypto = { path = "crates/core-crypto" }
 core-protocol = { path = "crates/core-protocol" }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+futures-util = "0.3"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 prost = "0.14.6"
 rand = "0.10.4"
+rcgen = "0.13"
 reed-solomon-erasure = "6.0.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
+stun = "0.17.3"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = "0.30.0"
 totp-rs = { version = "6.0.0", features = ["gen_secret", "zeroize"] }
 x25519-dalek = { version = "3.0.0", features = ["getrandom"] }
 zeroize = "1.8"
