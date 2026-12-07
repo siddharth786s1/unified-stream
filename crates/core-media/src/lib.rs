@@ -54,6 +54,9 @@ pub enum MediaError {
     InvalidWindowHandle,
 }
 
+/// Maximum supported video width or height (16K) to prevent OOM on malformed inputs.
+pub const MAX_VIDEO_DIMENSION: u32 = 16_384;
+
 static FFMPEG_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
 pub(crate) fn ensure_ffmpeg_init() -> Result<(), MediaError> {
@@ -62,4 +65,15 @@ pub(crate) fn ensure_ffmpeg_init() -> Result<(), MediaError> {
         .as_ref()
         .map(|_| ())
         .map_err(|e| MediaError::FfmpegInit(e.clone()))
+}
+
+/// Computes `width * height * 4` in `usize` with dimension bounds and overflow checks.
+pub(crate) fn bgra_byte_len(width: u32, height: u32) -> Result<usize, MediaError> {
+    if width == 0 || height == 0 || width > MAX_VIDEO_DIMENSION || height > MAX_VIDEO_DIMENSION {
+        return Err(MediaError::InvalidDimensions { width, height });
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(MediaError::InvalidDimensions { width, height })
 }

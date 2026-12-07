@@ -89,7 +89,7 @@ pub fn acquire_with_recovery<C: CaptureSource>(
 /// DXGI Desktop Duplication capturer with automatic `GdiCapturer` fallback.
 pub struct DxgiCapturer {
     monitor_index: u32,
-    backend: CapturerBackend,
+    backend: Option<CapturerBackend>,
 }
 
 enum CapturerBackend {
@@ -110,25 +110,27 @@ impl DxgiCapturer {
     /// Creates a new capturer for `monitor_index`, falling back to `GdiCapturer` if DXGI
     /// Desktop Duplication is unavailable.
     pub fn new(monitor_index: u32) -> Result<Self, CaptureError> {
+        let backend = Self::init_backend(monitor_index)?;
+        Ok(Self {
+            monitor_index,
+            backend: Some(backend),
+        })
+    }
+
+    fn init_backend(monitor_index: u32) -> Result<CapturerBackend, CaptureError> {
         match DxgiState::new(monitor_index) {
-            Ok(state) => Ok(Self {
-                monitor_index,
-                backend: CapturerBackend::Dxgi(state),
-            }),
+            Ok(state) => Ok(CapturerBackend::Dxgi(state)),
             Err(CaptureError::MonitorNotFound(idx)) => Err(CaptureError::MonitorNotFound(idx)),
             Err(_) => {
                 let gdi = GdiCapturer::new(monitor_index)?;
-                Ok(Self {
-                    monitor_index,
-                    backend: CapturerBackend::Gdi(gdi),
-                })
+                Ok(CapturerBackend::Gdi(gdi))
             }
         }
     }
 
     /// Returns `true` if using DXGI Desktop Duplication, `false` if using GDI fallback.
     pub fn is_dxgi(&self) -> bool {
-        matches!(self.backend, CapturerBackend::Dxgi(_))
+        matches!(self.backend, Some(CapturerBackend::Dxgi(_)))
     }
 }
 
@@ -137,19 +139,24 @@ impl CaptureSource for DxgiCapturer {
         &mut self,
         timeout_ms: u32,
     ) -> Result<Option<CapturedFrame>, CaptureError> {
-        match &mut self.backend {
-            CapturerBackend::Dxgi(state) => state.acquire_next_frame(timeout_ms),
-            CapturerBackend::Gdi(gdi) => gdi.acquire_next_frame(timeout_ms),
+        match self.backend.as_mut() {
+            Some(CapturerBackend::Dxgi(state)) => state.acquire_next_frame(timeout_ms),
+            Some(CapturerBackend::Gdi(gdi)) => gdi.acquire_next_frame(timeout_ms),
+            None => Err(CaptureError::Unsupported(
+                "capturer backend not initialized".to_string(),
+            )),
         }
     }
 
     fn reset(&mut self) -> Result<(), CaptureError> {
-        match &mut self.backend {
-            CapturerBackend::Dxgi(_) => {
-                *self = Self::new(self.monitor_index)?;
+        match self.backend.as_mut() {
+            Some(CapturerBackend::Gdi(gdi)) => gdi.reset(),
+            _ => {
+                // Drop existing DXGI duplication session before creating a new one.
+                self.backend = None;
+                self.backend = Some(Self::init_backend(self.monitor_index)?);
                 Ok(())
             }
-            CapturerBackend::Gdi(gdi) => gdi.reset(),
         }
     }
 }
@@ -346,6 +353,11 @@ impl CaptureSource for GdiCapturer {
                 ));
             }
 
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| CaptureError::GdiFailed("frame dimensions overflow".to_string()))?;
+
             let old_obj = SelectObject(mem_dc, bitmap.into());
             let blt_ok = BitBlt(
                 mem_dc,
@@ -358,8 +370,10 @@ impl CaptureSource for GdiCapturer {
                 self.rect.top,
                 SRCCOPY | CAPTUREBLT,
             );
+            // Restore original bitmap into mem_dc before calling GetDIBits.
+            SelectObject(mem_dc, old_obj);
 
-            let mut buf = vec![0u8; (width * height * 4) as usize];
+            let mut buf = vec![0u8; byte_len];
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
             bmi.bmiHeader.biWidth = width as i32;
@@ -383,7 +397,6 @@ impl CaptureSource for GdiCapturer {
                 0
             };
 
-            SelectObject(mem_dc, old_obj);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);

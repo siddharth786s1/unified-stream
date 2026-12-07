@@ -6,13 +6,37 @@ use ffmpeg_next::frame::Video as VideoFrame;
 use ffmpeg_next::picture::Type as PictureType;
 use ffmpeg_next::software::scaling::{Context as SwsContext, Flags as SwsFlags};
 use ffmpeg_next::{Dictionary, Packet, Rational};
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM};
 
 use crate::capture::{CapturedFrame, FrameStorage};
-use crate::{ensure_ffmpeg_init, MediaError, VideoCodec};
+use crate::{bgra_byte_len, ensure_ffmpeg_init, MediaError, VideoCodec, MAX_VIDEO_DIMENSION};
+
+struct StagingCache {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+struct MapGuard<'a> {
+    context: &'a ID3D11DeviceContext,
+    resource: &'a ID3D11Texture2D,
+}
+
+impl Drop for MapGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.Unmap(self.resource, 0);
+        }
+    }
+}
 
 /// Zero-B-frame low-latency video encoder with automatic hardware encoder selection
 /// (`*_nvenc`, `*_amf`, `*_qsv`) and software fallback (`libx264` / `libx265`).
@@ -27,6 +51,7 @@ pub struct VideoEncoder {
     src_frame: VideoFrame,
     dst_frame: VideoFrame,
     staging_bgra: Vec<u8>,
+    staging_cache: Option<StagingCache>,
     frame_index: i64,
     force_idr_next: bool,
 }
@@ -42,7 +67,13 @@ impl VideoEncoder {
     ) -> Result<Self, MediaError> {
         ensure_ffmpeg_init()?;
 
-        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        if width == 0
+            || height == 0
+            || width > MAX_VIDEO_DIMENSION
+            || height > MAX_VIDEO_DIMENSION
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
             return Err(MediaError::InvalidDimensions { width, height });
         }
         if fps == 0 {
@@ -99,6 +130,7 @@ impl VideoEncoder {
                         src_frame,
                         dst_frame,
                         staging_bgra: Vec::new(),
+                        staging_cache: None,
                         frame_index: 0,
                         force_idr_next: false,
                     });
@@ -127,16 +159,10 @@ impl VideoEncoder {
     /// Encodes a [`CapturedFrame`] and returns Annex B elementary stream bytes (empty if buffered).
     pub fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<u8>, MediaError> {
         let (src_w, src_h) = (frame.width, frame.height);
-        if src_w == 0 || src_h == 0 {
-            return Err(MediaError::InvalidDimensions {
-                width: src_w,
-                height: src_h,
-            });
-        }
+        let expected = bgra_byte_len(src_w, src_h)?;
 
         let bgra_slice: &[u8] = match &frame.storage {
             FrameStorage::CpuBgra(bytes) => {
-                let expected = (src_w * src_h * 4) as usize;
                 if bytes.len() < expected {
                     return Err(MediaError::InvalidPixelBuffer(format!(
                         "expected at least {expected} BGRA bytes, got {}",
@@ -146,7 +172,14 @@ impl VideoEncoder {
                 bytes
             }
             FrameStorage::D3D11Texture(tex) => {
-                read_d3d11_texture_bgra(tex, src_w, src_h, &mut self.staging_bgra)?;
+                read_d3d11_texture_bgra(
+                    tex,
+                    src_w,
+                    src_h,
+                    expected,
+                    &mut self.staging_cache,
+                    &mut self.staging_bgra,
+                )?;
                 &self.staging_bgra
             }
         };
@@ -168,7 +201,7 @@ impl VideoEncoder {
             self.sws_src_dims = (src_w, src_h);
         }
 
-        let row_bytes = (src_w * 4) as usize;
+        let row_bytes = (src_w as usize) * 4;
         let stride = self.src_frame.stride(0);
         let dst_plane = self.src_frame.data_mut(0);
         for y in 0..src_h as usize {
@@ -255,58 +288,109 @@ fn read_d3d11_texture_bgra(
     tex: &ID3D11Texture2D,
     width: u32,
     height: u32,
+    expected_bytes: usize,
+    staging_cache: &mut Option<StagingCache>,
     out: &mut Vec<u8>,
 ) -> Result<(), MediaError> {
     unsafe {
-        let device = tex
-            .GetDevice()
-            .map_err(|e| MediaError::D3d11(e.to_string()))?;
-        let context = device
-            .GetImmediateContext()
-            .map_err(|e| MediaError::D3d11(e.to_string()))?;
-
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         tex.GetDesc(&mut desc);
 
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: desc.Width,
-            Height: desc.Height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: desc.Format,
-            SampleDesc: desc.SampleDesc,
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(MediaError::D3d11(format!(
+                "unsupported D3D11 texture format {:?}; expected DXGI_FORMAT_B8G8R8A8_UNORM",
+                desc.Format
+            )));
+        }
+        if width > desc.Width || height > desc.Height {
+            return Err(MediaError::InvalidDimensions { width, height });
+        }
+
+        let device = tex
+            .GetDevice()
+            .map_err(|e| MediaError::D3d11(e.to_string()))?;
+
+        let needs_recreate = match staging_cache.as_ref() {
+            Some(cache) => {
+                cache.device.as_raw() != device.as_raw()
+                    || cache.width != desc.Width
+                    || cache.height != desc.Height
+                    || cache.format != desc.Format
+            }
+            None => true,
         };
 
-        let mut staging: Option<ID3D11Texture2D> = None;
-        device
-            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-            .map_err(|e| MediaError::D3d11(e.to_string()))?;
-        let staging = staging.ok_or_else(|| {
-            MediaError::D3d11("CreateTexture2D for staging returned null".to_string())
-        })?;
+        if needs_recreate {
+            let context = device
+                .GetImmediateContext()
+                .map_err(|e| MediaError::D3d11(e.to_string()))?;
 
-        context.CopyResource(&staging, tex);
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: desc.SampleDesc,
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+
+            let mut staging: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .map_err(|e| MediaError::D3d11(e.to_string()))?;
+            let texture = staging.ok_or_else(|| {
+                MediaError::D3d11("CreateTexture2D for staging returned null".to_string())
+            })?;
+
+            *staging_cache = Some(StagingCache {
+                device,
+                context,
+                texture,
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+            });
+        }
+
+        let cache = staging_cache.as_ref().expect("staging cache initialized");
+        cache.context.CopyResource(&cache.texture, tex);
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        cache
+            .context
+            .Map(&cache.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|e| MediaError::D3d11(e.to_string()))?;
+        let _map_guard = MapGuard {
+            context: &cache.context,
+            resource: &cache.texture,
+        };
 
-        let row_bytes = (width * 4) as usize;
-        out.resize((width * height * 4) as usize, 0);
-        let src_ptr = mapped.pData as *const u8;
+        if mapped.pData.is_null() {
+            return Err(MediaError::D3d11(
+                "D3D11 Map returned null data pointer".to_string(),
+            ));
+        }
+
+        let row_bytes = (width as usize) * 4;
         let pitch = mapped.RowPitch as usize;
+        if pitch < row_bytes {
+            return Err(MediaError::D3d11(format!(
+                "mapped RowPitch ({pitch}) smaller than row bytes ({row_bytes})"
+            )));
+        }
+
+        out.resize(expected_bytes, 0);
+        let src_ptr = mapped.pData as *const u8;
         for y in 0..height as usize {
             let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
             let dst_start = y * row_bytes;
             out[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
         }
 
-        context.Unmap(&staging, 0);
         Ok(())
     }
 }

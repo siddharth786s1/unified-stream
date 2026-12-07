@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -20,11 +20,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
-use crate::MediaError;
+use crate::{bgra_byte_len, MediaError, MAX_VIDEO_DIMENSION};
 
 /// Presents decoded BGRA buffers or D3D11 textures to a Win32 `HWND` via a DXGI flip-discard swapchain.
 pub struct D3d11Presenter {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
     backbuffer: Option<ID3D11Texture2D>,
@@ -38,9 +38,7 @@ impl D3d11Presenter {
         if hwnd == 0 {
             return Err(MediaError::InvalidWindowHandle);
         }
-        if width == 0 || height == 0 {
-            return Err(MediaError::InvalidDimensions { width, height });
-        }
+        let _ = bgra_byte_len(width, height)?;
 
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
@@ -111,7 +109,7 @@ impl D3d11Presenter {
         };
 
         Ok(Self {
-            _device: device,
+            device,
             context,
             swap_chain,
             backbuffer: Some(backbuffer),
@@ -120,9 +118,14 @@ impl D3d11Presenter {
         })
     }
 
+    /// Returns a reference to the presenter's `ID3D11Device` for callers sharing GPU textures.
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
     /// Uploads a tightly packed BGRA frame and presents it immediately.
     pub fn present_bgra(&mut self, width: u32, height: u32, bgra: &[u8]) -> Result<(), MediaError> {
-        let expected = (width * height * 4) as usize;
+        let expected = bgra_byte_len(width, height)?;
         if bgra.len() < expected {
             return Err(MediaError::InvalidPixelBuffer(format!(
                 "expected at least {expected} BGRA bytes, got {}",
@@ -156,8 +159,42 @@ impl D3d11Presenter {
         Ok(())
     }
 
-    /// Copies a GPU D3D11 texture to the backbuffer and presents it immediately.
+    /// Copies a GPU D3D11 texture (owned by `self.device()`) to the backbuffer and presents it.
     pub fn present_texture(&mut self, texture: &ID3D11Texture2D) -> Result<(), MediaError> {
+        let tex_device = unsafe {
+            texture
+                .GetDevice()
+                .map_err(|e| MediaError::D3d11(e.to_string()))?
+        };
+        if tex_device.as_raw() != self.device.as_raw() {
+            return Err(MediaError::D3d11(
+                "texture belongs to a different D3D11 device".to_string(),
+            ));
+        }
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(MediaError::D3d11(format!(
+                "unsupported texture format {:?}; expected DXGI_FORMAT_B8G8R8A8_UNORM",
+                desc.Format
+            )));
+        }
+        if desc.Width == 0
+            || desc.Height == 0
+            || desc.Width > MAX_VIDEO_DIMENSION
+            || desc.Height > MAX_VIDEO_DIMENSION
+        {
+            return Err(MediaError::InvalidDimensions {
+                width: desc.Width,
+                height: desc.Height,
+            });
+        }
+
+        if desc.Width != self.width || desc.Height != self.height {
+            self.resize(desc.Width, desc.Height)?;
+        }
+
         let backbuffer = self
             .backbuffer
             .as_ref()
@@ -174,9 +211,7 @@ impl D3d11Presenter {
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<(), MediaError> {
-        if width == 0 || height == 0 {
-            return Err(MediaError::InvalidDimensions { width, height });
-        }
+        let _ = bgra_byte_len(width, height)?;
         unsafe {
             // Release the backbuffer COM reference before calling ResizeBuffers.
             self.backbuffer = None;

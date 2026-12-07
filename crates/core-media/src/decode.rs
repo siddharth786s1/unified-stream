@@ -9,7 +9,7 @@ use ffmpeg_next::frame::Video as VideoFrame;
 use ffmpeg_next::software::scaling::{Context as SwsContext, Flags as SwsFlags};
 use ffmpeg_next::Packet;
 
-use crate::{ensure_ffmpeg_init, MediaError, VideoCodec};
+use crate::{bgra_byte_len, ensure_ffmpeg_init, MediaError, VideoCodec};
 
 /// Decoded video frame in tightly packed top-down BGRA format.
 #[derive(Debug, Clone)]
@@ -80,23 +80,66 @@ impl VideoDecoder {
         self.hw_accelerated
     }
 
-    /// Decodes an encoded packet and returns a `DecodedFrame` if one is ready.
+    /// Decodes an encoded packet and returns the first ready `DecodedFrame` (if any).
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<DecodedFrame>, MediaError> {
-        let packet = Packet::copy(data);
-        self.decoder
-            .send_packet(&packet)
-            .map_err(|e| MediaError::Decode(e.to_string()))?;
+        let mut frames = self.decode_frames(data)?;
+        Ok(if frames.is_empty() {
+            None
+        } else {
+            Some(frames.remove(0))
+        })
+    }
 
-        let mut raw_frame = VideoFrame::empty();
-        match self.decoder.receive_frame(&mut raw_frame) {
+    /// Decodes an encoded packet, draining all ready frames and handling `EAGAIN` on `send_packet`.
+    pub fn decode_frames(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>, MediaError> {
+        let packet = Packet::copy(data);
+        let mut frames = Vec::new();
+
+        match self.decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::ffi::EAGAIN => {
-                return Ok(None);
+                // Drain buffered frames before retrying send_packet.
+                self.drain_frames(&mut frames)?;
+                self.decoder
+                    .send_packet(&packet)
+                    .map_err(|e| MediaError::Decode(e.to_string()))?;
             }
-            Err(ffmpeg_next::Error::Eof) => return Ok(None),
             Err(e) => return Err(MediaError::Decode(e.to_string())),
         }
 
+        self.drain_frames(&mut frames)?;
+        Ok(frames)
+    }
+
+    /// Flushes any buffered frames remaining in the decoder.
+    pub fn flush(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        self.decoder
+            .send_eof()
+            .map_err(|e| MediaError::Decode(e.to_string()))?;
+        let mut frames = Vec::new();
+        self.drain_frames(&mut frames)?;
+        Ok(frames)
+    }
+
+    fn drain_frames(&mut self, out: &mut Vec<DecodedFrame>) -> Result<(), MediaError> {
+        loop {
+            let mut raw_frame = VideoFrame::empty();
+            match self.decoder.receive_frame(&mut raw_frame) {
+                Ok(()) => {
+                    let decoded = self.convert_frame(raw_frame)?;
+                    out.push(decoded);
+                }
+                Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::ffi::EAGAIN => {
+                    break;
+                }
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(e) => return Err(MediaError::Decode(e.to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    fn convert_frame(&mut self, raw_frame: VideoFrame) -> Result<DecodedFrame, MediaError> {
         let cpu_frame = if unsafe { !(*raw_frame.as_ptr()).hw_frames_ctx.is_null() } {
             let mut sw_frame = VideoFrame::empty();
             let ret = unsafe {
@@ -114,10 +157,8 @@ impl VideoDecoder {
 
         let width = cpu_frame.width();
         let height = cpu_frame.height();
+        let byte_len = bgra_byte_len(width, height)?;
         let src_fmt = cpu_frame.format();
-        if width == 0 || height == 0 {
-            return Err(MediaError::InvalidDimensions { width, height });
-        }
 
         if self.sws.is_none() || self.sws_params != (src_fmt, width, height) {
             self.sws = Some(
@@ -142,10 +183,10 @@ impl VideoDecoder {
             .run(&cpu_frame, &mut self.bgra_frame)
             .map_err(|e| MediaError::Decode(e.to_string()))?;
 
-        let row_bytes = (width * 4) as usize;
+        let row_bytes = (width as usize) * 4;
         let stride = self.bgra_frame.stride(0);
         let src_plane = self.bgra_frame.data(0);
-        let mut bgra = vec![0u8; row_bytes * height as usize];
+        let mut bgra = vec![0u8; byte_len];
         for y in 0..height as usize {
             let src_start = y * stride;
             let dst_start = y * row_bytes;
@@ -153,10 +194,10 @@ impl VideoDecoder {
                 .copy_from_slice(&src_plane[src_start..src_start + row_bytes]);
         }
 
-        Ok(Some(DecodedFrame {
+        Ok(DecodedFrame {
             width,
             height,
             bgra,
-        }))
+        })
     }
 }
