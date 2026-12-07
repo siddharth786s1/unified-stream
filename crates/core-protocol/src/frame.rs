@@ -259,12 +259,21 @@ pub struct TriggerSas {
     pub requested_by_pubkey: Vec<u8>,
 }
 
+/// Client-requested video codec and bitrate cap sent after authentication succeeds.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
+pub struct StreamConfig {
+    #[prost(string, tag = "1")]
+    pub codec: String,
+    #[prost(uint32, tag = "2")]
+    pub max_bitrate_bps: u32,
+}
+
 /// Envelope for Prost serialization of [`ControlMessage`] variants.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, prost::Message)]
 pub struct ControlEnvelope {
     #[prost(
         oneof = "ControlMessage",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub message: Option<ControlMessage>,
 }
@@ -300,6 +309,8 @@ pub enum ControlMessage {
     PeerIdConflict(PeerIdConflict),
     #[prost(message, tag = "14")]
     PeerOffline(PeerOffline),
+    #[prost(message, tag = "15")]
+    StreamConfig(StreamConfig),
 }
 
 impl ControlMessage {

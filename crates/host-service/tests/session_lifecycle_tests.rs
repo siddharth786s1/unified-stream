@@ -510,3 +510,103 @@ fn stale_session_id_cannot_end_newer_active_session() {
     svc.end_session_if_matches(sid2);
     assert!(svc.is_idle());
 }
+
+#[tokio::test]
+async fn disconnect_active_session_closes_bridge_pipe_before_waiting_on_process() {
+    let (mut svc, state, _dir) = make_service("246810");
+    svc.set_active_peer_id(core_protocol::PeerId::default_literal());
+    svc.set_lan_port(45678);
+
+    // Verify GetStatus reflects active_peer_id and lan_port.
+    match svc.handle_ipc(IpcMessage::GetStatus) {
+        IpcResponse::Status {
+            peer_id, lan_port, ..
+        } => {
+            assert_eq!(peer_id, "0021");
+            assert_eq!(lan_port, 45678);
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    let host_identity = svc.identity().clone();
+    let svc = Arc::new(tokio::sync::Mutex::new(svc));
+
+    let listener = HostLanListener::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let svc_accept = Arc::clone(&svc);
+    let accept_task = tokio::spawn(async move {
+        let server_conn = listener.accept(&host_identity).await.unwrap();
+        handle_incoming_peer(svc_accept, server_conn).await;
+    });
+
+    let client_identity = DeviceIdentity::generate();
+    let mut client_conn = PeerConnection::connect_direct_lan(addr, &client_identity)
+        .await
+        .unwrap();
+
+    let (_ch, challenge_bytes) = client_conn.recv_channel().await.unwrap();
+    let ControlMessage::AuthChallenge(challenge) =
+        ControlMessage::decode_prost(&challenge_bytes).unwrap()
+    else {
+        panic!("expected AuthChallenge");
+    };
+    let sig = client_identity.sign(&challenge.nonce);
+    let auth_resp = ControlMessage::AuthResponse(AuthResponse {
+        secret: "246810".to_owned(),
+        totp_code: None,
+        signature: sig.to_vec(),
+    });
+    client_conn
+        .send_channel(ChannelId::Control, &auth_resp.encode_prost())
+        .await
+        .unwrap();
+
+    let (_ch, res_bytes) = client_conn.recv_channel().await.unwrap();
+    let ControlMessage::AuthResult(auth_res) = ControlMessage::decode_prost(&res_bytes).unwrap()
+    else {
+        panic!("expected AuthResult");
+    };
+    assert!(auth_res.accepted);
+
+    let pipe_name = svc
+        .lock()
+        .await
+        .active_agent_info()
+        .unwrap()
+        .session_pipe_name
+        .clone();
+    let mut agent_pipe = open_agent_pipe_with_retry(&pipe_name).await;
+    send_agent_pipe_frame(
+        &mut agent_pipe,
+        ChannelId::Video,
+        b"frame-before-disconnect",
+    )
+    .await;
+    let (ch, v1) = client_conn.recv_channel().await.unwrap();
+    assert_eq!(ch, ChannelId::Video);
+    assert_eq!(v1, b"frame-before-disconnect");
+
+    // Trigger DisconnectActiveSession asynchronously (outside the mutex for terminate()).
+    let resp = HostServiceLoop::handle_ipc_async(&svc, IpcMessage::DisconnectActiveSession).await;
+    assert_eq!(resp, IpcResponse::Ok);
+
+    // Bridge must have closed the agent pipe cleanly (EOF/BrokenPipe).
+    let mut eof_buf = [0u8; 1];
+    let eof_res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        agent_pipe.read(&mut eof_buf),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(eof_res, Ok(0) | Err(_)));
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), accept_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(svc.lock().await.is_idle());
+    assert_eq!(state.lock().unwrap().terminations, 1);
+}

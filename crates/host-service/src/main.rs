@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use core_crypto::{AuthPolicy, DeviceIdentity, HostStore};
-use core_net::{HostLanListener, HostSignalRunner};
+use core_net::{HostLanListener, HostSignalRunner, LanAdvertiser};
 use core_protocol::PeerId;
 use host_service::ipc_server::{IpcMessage, IpcServer, DEFAULT_IPC_PIPE_NAME};
 use host_service::service_loop::{handle_incoming_peer, HostServiceLoop};
@@ -192,19 +192,33 @@ async fn run_service_runtime(
     let identity = DeviceIdentity::load_or_generate(&cfg.data_dir.join("device_key"))?;
     let store = HostStore::open(&cfg.data_dir.join("host.db"))?;
     let auth_policy: AuthPolicy = store.load_auth_policy(cfg.pin)?;
+    let requested_peer = cfg
+        .peer_id
+        .as_deref()
+        .and_then(|s| PeerId::parse(s).ok())
+        .unwrap_or_else(PeerId::default_literal);
+
+    let lan_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.lan_port);
+    let lan_listener = HostLanListener::bind(lan_addr).await?;
+    let bound_lan_port = lan_listener.local_addr()?.port();
 
     let spawner = Arc::new(WindowsAgentSpawner::new(console_mode));
     let sas = Arc::new(Win32SasInvoker);
-    let service = Arc::new(Mutex::new(
-        HostServiceLoop::new(
-            identity.clone(),
-            store,
-            auth_policy,
-            spawner,
-            sas,
-            cfg.data_dir.clone(),
-        )
-        .with_restricted_pipes(!console_mode),
+    let mut svc_loop = HostServiceLoop::new(
+        identity.clone(),
+        store,
+        auth_policy,
+        spawner,
+        sas,
+        cfg.data_dir.clone(),
+    )
+    .with_restricted_pipes(!console_mode)
+    .with_active_peer_id(requested_peer.clone());
+    svc_loop.set_lan_port(bound_lan_port);
+    let service = Arc::new(Mutex::new(svc_loop));
+
+    let lan_advertiser = Arc::new(std::sync::Mutex::new(
+        LanAdvertiser::advertise(&requested_peer, bound_lan_port).ok(),
     ));
 
     let ipc_server = IpcServer::bind(&cfg.pipe_name, !console_mode)?;
@@ -213,8 +227,6 @@ async fn run_service_runtime(
         ipc_server.serve_once_loop(ipc_svc).await;
     });
 
-    let lan_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.lan_port);
-    let lan_listener = HostLanListener::bind(lan_addr).await?;
     let lan_svc = Arc::clone(&service);
     let lan_identity = identity.clone();
     let lan_task = tokio::spawn(async move {
@@ -234,14 +246,11 @@ async fn run_service_runtime(
     let signal_task = cfg.signal_url.clone().map(|signal_url| {
         let sig_svc = Arc::clone(&service);
         let sig_identity = identity.clone();
+        let sig_advertiser = Arc::clone(&lan_advertiser);
         let pinned_key = cfg.pinned_key;
-        let requested_peer = cfg
-            .peer_id
-            .as_deref()
-            .and_then(|s| PeerId::parse(s).ok())
-            .unwrap_or_else(PeerId::default_literal);
+        let initial_peer = requested_peer.clone();
         tokio::spawn(async move {
-            let mut active_peer_id = requested_peer;
+            let mut active_peer_id = initial_peer;
             let mut backoff_ms: u64 = 250;
             loop {
                 let runner_res = HostSignalRunner::connect(
@@ -255,12 +264,27 @@ async fn run_service_runtime(
                 let mut runner = match runner_res {
                     Ok(r) => {
                         backoff_ms = 250;
+                        let confirmed = r.peer_id().clone();
+                        sig_svc.lock().await.set_active_peer_id(confirmed.clone());
+                        if confirmed != active_peer_id {
+                            active_peer_id = confirmed.clone();
+                            if let Ok(mut adv) = sig_advertiser.lock() {
+                                *adv = LanAdvertiser::advertise(&confirmed, bound_lan_port).ok();
+                            }
+                        }
                         r
                     }
                     Err(core_net::NetError::Signaling(ref msg))
                         if msg.contains("peer_id conflict") =>
                     {
                         active_peer_id = sig_identity.peer_id();
+                        sig_svc
+                            .lock()
+                            .await
+                            .set_active_peer_id(active_peer_id.clone());
+                        if let Ok(mut adv) = sig_advertiser.lock() {
+                            *adv = LanAdvertiser::advertise(&active_peer_id, bound_lan_port).ok();
+                        }
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(5000);
                         continue;
@@ -292,17 +316,27 @@ async fn run_service_runtime(
                     Some(ServiceEvent::Stop) | None => break,
                     Some(ServiceEvent::DesktopCheck) => {
                         let desktop = detect_input_desktop();
-                        let mut guard = service.lock().await;
-                        let _ = guard.handle_ipc(IpcMessage::DesktopChanged { desktop });
+                        let _ = HostServiceLoop::handle_ipc_async(
+                            &service,
+                            IpcMessage::DesktopChanged { desktop },
+                        )
+                        .await;
                     }
                 }
             }
             _ = poll_tick.tick() => {
                 let desktop = detect_input_desktop();
-                let mut guard = service.lock().await;
-                guard.poll_agent_exit();
-                if guard.current_desktop() != desktop {
-                    let _ = guard.handle_ipc(IpcMessage::DesktopChanged { desktop });
+                let changed = {
+                    let mut guard = service.lock().await;
+                    guard.poll_agent_exit();
+                    guard.current_desktop() != desktop
+                };
+                if changed {
+                    let _ = HostServiceLoop::handle_ipc_async(
+                        &service,
+                        IpcMessage::DesktopChanged { desktop },
+                    )
+                    .await;
                 }
             }
         }
@@ -312,6 +346,9 @@ async fn run_service_runtime(
     lan_task.abort();
     if let Some(sig_task) = signal_task {
         sig_task.abort();
+    }
+    if let Ok(mut adv) = lan_advertiser.lock() {
+        *adv = None;
     }
     service.lock().await.end_active_session();
     Ok(())

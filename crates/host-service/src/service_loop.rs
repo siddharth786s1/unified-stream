@@ -8,8 +8,8 @@ use std::time::Duration;
 use core_crypto::{verify_signature, AuthPolicy, DeviceIdentity, HostStore};
 use core_net::PeerConnection;
 use core_protocol::{
-    AuthChallenge, AuthResult, ChannelId, ControlMessage, HostBusy, PermissionFlags, SessionError,
-    SessionGuard, SessionLock,
+    AuthChallenge, AuthResult, ChannelId, ControlMessage, HostBusy, PeerId, PermissionFlags,
+    SessionError, SessionGuard, SessionLock,
 };
 use rand::RngExt;
 use thiserror::Error;
@@ -46,6 +46,13 @@ pub enum SessionConnectError {
     SpawnFailed(String),
 }
 
+/// Control signal sent from `HostServiceLoop` to `bridge_peer_to_agent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PipeControl {
+    Active(String),
+    Close,
+}
+
 /// Metadata and RAII guards for the currently active 1:1 session.
 pub struct ActiveAgentSession {
     pub session_id: u64,
@@ -55,12 +62,14 @@ pub struct ActiveAgentSession {
     pub permissions: PermissionFlags,
     pub desktop_name: String,
     pub session_pipe_name: String,
-    pipe_handoff_tx: watch::Sender<String>,
+    pipe_handoff_tx: watch::Sender<PipeControl>,
 }
 
 /// State machine owned by `host-service` enforcing zero-idle overhead and 1:1 exclusivity.
 pub struct HostServiceLoop {
     identity: DeviceIdentity,
+    active_peer_id: PeerId,
+    lan_port: u16,
     store: HostStore,
     auth_policy: AuthPolicy,
     session_lock: SessionLock,
@@ -84,8 +93,11 @@ impl HostServiceLoop {
         data_dir: PathBuf,
     ) -> Self {
         let agent_exe = resolve_agent_exe(&data_dir);
+        let active_peer_id = identity.peer_id();
         Self {
             identity,
+            active_peer_id,
+            lan_port: 0,
             store,
             auth_policy,
             session_lock: SessionLock::new(),
@@ -103,6 +115,27 @@ impl HostServiceLoop {
     pub fn with_restricted_pipes(mut self, restrict: bool) -> Self {
         self.restrict_pipes = restrict;
         self
+    }
+
+    /// Sets the initial active [`PeerId`] reported by `GetStatus` and `HostBusy`.
+    pub fn with_active_peer_id(mut self, peer_id: PeerId) -> Self {
+        self.active_peer_id = peer_id;
+        self
+    }
+
+    /// Updates the active [`PeerId`] (e.g. after `RegisterAck` or `PeerIdConflict`).
+    pub fn set_active_peer_id(&mut self, peer_id: PeerId) {
+        self.active_peer_id = peer_id;
+    }
+
+    /// Returns the currently active [`PeerId`].
+    pub fn active_peer_id(&self) -> &PeerId {
+        &self.active_peer_id
+    }
+
+    /// Sets the bound direct LAN TCP port reported by `GetStatus`.
+    pub fn set_lan_port(&mut self, port: u16) {
+        self.lan_port = port;
     }
 
     /// Returns `true` when no 1:1 session is active (`active_agent == None`).
@@ -190,7 +223,7 @@ impl HostServiceLoop {
 
         self.session_seq = self.session_seq.wrapping_add(1);
         let session_id = self.session_seq;
-        let (pipe_handoff_tx, _) = watch::channel(session_pipe_name.clone());
+        let (pipe_handoff_tx, _) = watch::channel(PipeControl::Active(session_pipe_name.clone()));
         self.active_agent = Some(ActiveAgentSession {
             session_id,
             guard,
@@ -205,16 +238,20 @@ impl HostServiceLoop {
         Ok(permissions)
     }
 
+    fn end_active_session_inner(&mut self) -> Option<Box<dyn AgentHandle>> {
+        let active = self.active_agent.take()?;
+        let _ = active.pipe_handoff_tx.send(PipeControl::Close);
+        let _ =
+            self.store
+                .record_audit_event(Some(&active.peer_pubkey), "session_ended", "terminated");
+        drop(active.guard);
+        Some(active.handle)
+    }
+
     /// Terminates any active `host-agent`, releases `SessionLock`, and returns to zero-idle state.
     pub fn end_active_session(&mut self) {
-        if let Some(mut active) = self.active_agent.take() {
-            active.handle.terminate();
-            let _ = self.store.record_audit_event(
-                Some(&active.peer_pubkey),
-                "session_ended",
-                "terminated",
-            );
-            drop(active.guard);
+        if let Some(mut handle) = self.end_active_session_inner() {
+            handle.terminate();
         }
     }
 
@@ -262,17 +299,51 @@ impl HostServiceLoop {
         Ok(())
     }
 
-    /// Handles a single [`IpcMessage`] from the `UnifiedStreamIpc` Named Pipe.
+    /// Handles a single [`IpcMessage`] from the `UnifiedStreamIpc` Named Pipe without holding
+    /// the service mutex while waiting for any old `host-agent` process to exit.
+    pub async fn handle_ipc_async(
+        service: &Arc<Mutex<HostServiceLoop>>,
+        msg: IpcMessage,
+    ) -> IpcResponse {
+        let (resp, old_handle) = {
+            let mut guard = service.lock().await;
+            guard.handle_ipc_inner(msg)
+        };
+        if let Some(mut handle) = old_handle {
+            // Yield so `bridge_peer_to_agent` can observe the pipe close/handoff signal
+            // before waiting on / terminating the old `host-agent` process.
+            tokio::task::yield_now().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                handle.terminate();
+            })
+            .await;
+        }
+        resp
+    }
+
+    /// Handles a single [`IpcMessage`] from the `UnifiedStreamIpc` Named Pipe synchronously.
     pub fn handle_ipc(&mut self, msg: IpcMessage) -> IpcResponse {
+        let (resp, old_handle) = self.handle_ipc_inner(msg);
+        if let Some(mut handle) = old_handle {
+            handle.terminate();
+        }
+        resp
+    }
+
+    fn handle_ipc_inner(&mut self, msg: IpcMessage) -> (IpcResponse, Option<Box<dyn AgentHandle>>) {
         match msg {
-            IpcMessage::GetStatus => IpcResponse::Status {
-                peer_id: self.identity.peer_id().as_str().to_owned(),
-                session_active: self.active_agent.is_some(),
-                active_peer_pubkey: self.active_agent.as_ref().map(|a| a.peer_pubkey),
-                active_desktop: self.current_desktop.clone(),
-                has_pin_or_password: self.auth_policy.requires_pin_or_password(),
-                totp_enabled: self.auth_policy.totp_enabled(),
-            },
+            IpcMessage::GetStatus => (
+                IpcResponse::Status {
+                    peer_id: self.active_peer_id.as_str().to_owned(),
+                    lan_port: self.lan_port,
+                    session_active: self.active_agent.is_some(),
+                    active_peer_pubkey: self.active_agent.as_ref().map(|a| a.peer_pubkey),
+                    active_desktop: self.current_desktop.clone(),
+                    has_pin_or_password: self.auth_policy.requires_pin_or_password(),
+                    totp_enabled: self.auth_policy.totp_enabled(),
+                },
+                None,
+            ),
             IpcMessage::SetPin { pin } => {
                 let cleared = pin.as_deref().is_none_or(str::is_empty);
                 self.auth_policy.set_pairing_pin(pin);
@@ -281,15 +352,15 @@ impl HostServiceLoop {
                     "set_pin",
                     if cleared { "cleared" } else { "updated" },
                 );
-                IpcResponse::Ok
+                (IpcResponse::Ok, None)
             }
             IpcMessage::TriggerSas => match self.trigger_sas(None) {
-                Ok(()) => IpcResponse::Ok,
-                Err(message) => IpcResponse::Error { message },
+                Ok(()) => (IpcResponse::Ok, None),
+                Err(message) => (IpcResponse::Error { message }, None),
             },
             IpcMessage::DisconnectActiveSession => {
-                self.end_active_session();
-                IpcResponse::Ok
+                let old_handle = self.end_active_session_inner();
+                (IpcResponse::Ok, old_handle)
             }
             IpcMessage::DesktopChanged { desktop } => {
                 let normalized = if desktop.trim().is_empty() {
@@ -298,18 +369,17 @@ impl HostServiceLoop {
                     desktop
                 };
                 if normalized == self.current_desktop {
-                    return IpcResponse::Ok;
+                    return (IpcResponse::Ok, None);
                 }
                 self.current_desktop = normalized.clone();
 
                 // If idle, preserve zero-idle overhead: do NOT spawn host-agent.
-                let Some(mut prev) = self.active_agent.take() else {
-                    return IpcResponse::Ok;
+                let Some(prev) = self.active_agent.take() else {
+                    return (IpcResponse::Ok, None);
                 };
 
-                // Active session: cleanly restart host-agent in the new desktop context while
-                // preserving the 1:1 SessionGuard. Notify the active bridge only after spawn succeeds.
-                prev.handle.terminate();
+                // Active session: spawn new host-agent first, signal bridge to drop old pipe
+                // and switch to `next_pipe`, then wait/terminate the old handle outside the mutex.
                 let next_pipe = self.next_session_pipe_name();
                 let cfg = AgentSpawnConfig {
                     agent_exe: self.agent_exe.clone(),
@@ -320,7 +390,9 @@ impl HostServiceLoop {
                 };
                 match self.spawner.spawn(&cfg) {
                     Ok(handle) => {
-                        let _ = prev.pipe_handoff_tx.send(next_pipe.clone());
+                        let _ = prev
+                            .pipe_handoff_tx
+                            .send(PipeControl::Active(next_pipe.clone()));
                         let _ = self.store.record_audit_event(
                             Some(&prev.peer_pubkey),
                             "desktop_changed",
@@ -336,14 +408,17 @@ impl HostServiceLoop {
                             session_pipe_name: next_pipe,
                             pipe_handoff_tx: prev.pipe_handoff_tx,
                         });
-                        IpcResponse::Ok
+                        (IpcResponse::Ok, Some(prev.handle))
                     }
                     Err(err) => {
-                        drop(prev.pipe_handoff_tx);
+                        let _ = prev.pipe_handoff_tx.send(PipeControl::Close);
                         drop(prev.guard);
-                        IpcResponse::Error {
-                            message: format!("failed to restart agent in {normalized}: {err}"),
-                        }
+                        (
+                            IpcResponse::Error {
+                                message: format!("failed to restart agent in {normalized}: {err}"),
+                            },
+                            Some(prev.handle),
+                        )
                     }
                 }
             }
@@ -378,7 +453,7 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
         let guard = service.lock().await;
         (
             guard.is_locked(),
-            guard.identity().peer_id().as_str().to_owned(),
+            guard.active_peer_id().as_str().to_owned(),
             guard.auth_policy.requires_pin_or_password(),
             guard.auth_policy.totp_enabled(),
         )
@@ -394,6 +469,7 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
         let _ = conn
             .send_channel(ChannelId::Control, &busy.encode_prost())
             .await;
+        conn.close().await;
         return;
     }
 
@@ -481,6 +557,18 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
             )
             .await;
         }
+        (Err(SessionConnectError::HostBusy), _, _) => {
+            let busy = ControlMessage::HostBusy(HostBusy {
+                peer_id: peer_id_str,
+                reason: "host already has an active 1:1 session".to_owned(),
+                request_id: 0,
+                client_pubkey: remote_pubkey.to_vec(),
+            });
+            let _ = conn
+                .send_channel(ChannelId::Control, &busy.encode_prost())
+                .await;
+            conn.close().await;
+        }
         (Err(err), _, _) => {
             let result = ControlMessage::AuthResult(AuthResult {
                 accepted: false,
@@ -490,9 +578,22 @@ pub async fn handle_incoming_peer(service: Arc<Mutex<HostServiceLoop>>, mut conn
             let _ = conn
                 .send_channel(ChannelId::Control, &result.encode_prost())
                 .await;
+            conn.close().await;
         }
         _ => {}
     }
+}
+
+async fn write_pipe_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    channel: ChannelId,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let total_len = (1 + payload.len()) as u32;
+    writer.write_all(&total_len.to_le_bytes()).await?;
+    writer.write_u8(channel.as_u8()).await?;
+    writer.write_all(payload).await?;
+    Ok(())
 }
 
 async fn bridge_peer_to_agent(
@@ -501,12 +602,13 @@ async fn bridge_peer_to_agent(
     remote_pubkey: [u8; 32],
     session_id: u64,
     initial_pipe_name: String,
-    mut handoff_rx: watch::Receiver<String>,
+    mut handoff_rx: watch::Receiver<PipeControl>,
     restrict_pipes: bool,
 ) {
     let mut current_pipe = initial_pipe_name;
     let mut len_buf = [0u8; 4];
     let agent_sddl = restrict_pipes.then_some(AGENT_PIPE_SDDL);
+    let mut last_stream_config: Option<Vec<u8>> = None;
 
     'outer: loop {
         let Ok(pipe) = create_restricted_pipe_server(&current_pipe, true, agent_sddl) else {
@@ -519,8 +621,13 @@ async fn bridge_peer_to_agent(
             }
             changed = handoff_rx.changed() => {
                 if changed.is_ok() {
-                    current_pipe = handoff_rx.borrow_and_update().clone();
-                    continue 'outer;
+                    match handoff_rx.borrow_and_update().clone() {
+                        PipeControl::Active(next) => {
+                            current_pipe = next;
+                            continue 'outer;
+                        }
+                        PipeControl::Close => break 'outer,
+                    }
                 }
                 false
             }
@@ -530,13 +637,35 @@ async fn bridge_peer_to_agent(
         }
 
         let (mut pipe_rx, mut pipe_tx) = tokio::io::split(pipe);
+        if let Some(cfg_payload) = &last_stream_config {
+            if write_pipe_frame(&mut pipe_tx, ChannelId::Control, cfg_payload)
+                .await
+                .is_err()
+            {
+                if handoff_rx.has_changed().unwrap_or(false) {
+                    match handoff_rx.borrow_and_update().clone() {
+                        PipeControl::Active(next) => {
+                            current_pipe = next;
+                            continue 'outer;
+                        }
+                        PipeControl::Close => break 'outer,
+                    }
+                }
+                break 'outer;
+            }
+        }
 
         loop {
             tokio::select! {
                 changed = handoff_rx.changed() => {
                     if changed.is_ok() {
-                        current_pipe = handoff_rx.borrow_and_update().clone();
-                        continue 'outer;
+                        match handoff_rx.borrow_and_update().clone() {
+                            PipeControl::Active(next) => {
+                                current_pipe = next;
+                                continue 'outer;
+                            }
+                            PipeControl::Close => break 'outer,
+                        }
                     }
                     break 'outer;
                 }
@@ -556,19 +685,36 @@ async fn bridge_peer_to_agent(
                                         });
                                         let _ = conn.send_channel(ChannelId::Control, &pong.encode_prost()).await;
                                     }
+                                    ControlMessage::StreamConfig(cfg) => {
+                                        let encoded = ControlMessage::StreamConfig(cfg).encode_prost();
+                                        if write_pipe_frame(&mut pipe_tx, ChannelId::Control, &encoded).await.is_err() {
+                                            if handoff_rx.has_changed().unwrap_or(false) {
+                                                match handoff_rx.borrow_and_update().clone() {
+                                                    PipeControl::Active(next) => {
+                                                        current_pipe = next;
+                                                        continue 'outer;
+                                                    }
+                                                    PipeControl::Close => break 'outer,
+                                                }
+                                            }
+                                            break 'outer;
+                                        }
+                                        last_stream_config = Some(encoded);
+                                    }
                                     _ => {}
                                 }
                             }
                         }
                         Ok((ch, payload)) if payload.len() <= MAX_AGENT_DATA_FRAME_BYTES => {
-                            let total_len = (1 + payload.len()) as u32;
-                            if pipe_tx.write_all(&total_len.to_le_bytes()).await.is_err()
-                                || pipe_tx.write_u8(ch.as_u8()).await.is_err()
-                                || pipe_tx.write_all(&payload).await.is_err()
-                            {
+                            if write_pipe_frame(&mut pipe_tx, ch, &payload).await.is_err() {
                                 if handoff_rx.has_changed().unwrap_or(false) {
-                                    current_pipe = handoff_rx.borrow_and_update().clone();
-                                    continue 'outer;
+                                    match handoff_rx.borrow_and_update().clone() {
+                                        PipeControl::Active(next) => {
+                                            current_pipe = next;
+                                            continue 'outer;
+                                        }
+                                        PipeControl::Close => break 'outer,
+                                    }
                                 }
                                 break 'outer;
                             }
@@ -580,8 +726,13 @@ async fn bridge_peer_to_agent(
                 read_res = pipe_rx.read_exact(&mut len_buf) => {
                     if read_res.is_err() {
                         if handoff_rx.has_changed().unwrap_or(false) {
-                            current_pipe = handoff_rx.borrow_and_update().clone();
-                            continue 'outer;
+                            match handoff_rx.borrow_and_update().clone() {
+                                PipeControl::Active(next) => {
+                                    current_pipe = next;
+                                    continue 'outer;
+                                }
+                                PipeControl::Close => break 'outer,
+                            }
                         }
                         break 'outer;
                     }
@@ -592,8 +743,13 @@ async fn bridge_peer_to_agent(
                     let mut frame = vec![0u8; frame_len];
                     if pipe_rx.read_exact(&mut frame).await.is_err() {
                         if handoff_rx.has_changed().unwrap_or(false) {
-                            current_pipe = handoff_rx.borrow_and_update().clone();
-                            continue 'outer;
+                            match handoff_rx.borrow_and_update().clone() {
+                                PipeControl::Active(next) => {
+                                    current_pipe = next;
+                                    continue 'outer;
+                                }
+                                PipeControl::Close => break 'outer,
+                            }
                         }
                         break 'outer;
                     }
@@ -607,5 +763,6 @@ async fn bridge_peer_to_agent(
         }
     }
 
+    conn.close().await;
     service.lock().await.end_session_if_matches(session_id);
 }

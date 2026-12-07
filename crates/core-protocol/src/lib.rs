@@ -9,7 +9,7 @@ use thiserror::Error;
 pub use frame::{
     AuthChallenge, AuthResponse, AuthResult, ChannelId, ControlEnvelope, ControlMessage,
     Disconnect, HostBusy, PeerIdConflict, PeerOffline, Ping, Pong, RegisterAck, RegisterHost,
-    SessionAnswer, SessionOffer, TriggerSas, WireHeader, WIRE_HEADER_LEN,
+    SessionAnswer, SessionOffer, StreamConfig, TriggerSas, WireHeader, WIRE_HEADER_LEN,
 };
 pub use peer_id::PeerId;
 pub use session::{PermissionFlags, SessionError, SessionGuard, SessionLock};

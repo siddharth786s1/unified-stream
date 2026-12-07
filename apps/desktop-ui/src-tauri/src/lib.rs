@@ -1,9 +1,10 @@
 //! Tauri v2 unified Host/Client/Tray backend for Unified Stream.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use client_core::{ClientAuth, ClientSession, SessionStats, StreamConfig};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 const TRAY_ID: &str = "unified-stream-tray";
 const MENU_SHOW: &str = "show";
@@ -24,7 +25,7 @@ const MENU_QUIT: &str = "quit";
 
 #[derive(Default)]
 struct AppState {
-    client_active: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Child>>>,
 }
 
 /// Host status DTO returned to the React frontend.
@@ -55,7 +56,7 @@ impl Default for HostStatusDto {
 }
 
 /// Connection parameters submitted from the Client tab.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectRequestDto {
     pub peer_id: String,
@@ -70,7 +71,7 @@ pub struct ConnectRequestDto {
 }
 
 /// Live client session stats emitted to the React frontend.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientStatsDto {
     pub connected: bool,
@@ -79,6 +80,13 @@ pub struct ClientStatsDto {
     pub rtt_ms: f32,
     pub transport: String,
     pub fec_recovered: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum StreamChildEvent {
+    Stats(ClientStatsDto),
+    Error { error: String },
 }
 
 fn format_tray_tooltip(status: &HostStatusDto) -> String {
@@ -102,6 +110,7 @@ async fn query_host_status() -> HostStatusDto {
     match send_ipc_request(DEFAULT_IPC_PIPE_NAME, &IpcMessage::GetStatus).await {
         Ok(IpcResponse::Status {
             peer_id,
+            lan_port: _,
             session_active,
             active_peer_pubkey,
             active_desktop,
@@ -177,73 +186,188 @@ async fn trigger_host_sas() -> Result<(), String> {
     }
 }
 
+fn terminate_active_client(active_child: &Mutex<Option<Child>>) {
+    let mut guard = active_child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[tauri::command]
+async fn disconnect_client(state: State<'_, AppState>) -> Result<(), String> {
+    let active_child = Arc::clone(&state.active_child);
+    tokio::task::spawn_blocking(move || terminate_active_client(&active_child))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn connect_to_peer(
     app: AppHandle,
     state: State<'_, AppState>,
     req: ConnectRequestDto,
 ) -> Result<(), String> {
-    if state
-        .client_active
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
+    let _cfg = build_stream_config(&req)?;
+    let _identity = load_client_identity()?;
+
     {
-        return Err("a client streaming session is already active".to_owned());
+        let mut guard = state
+            .active_child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    return Err("a client streaming session is already active".to_owned());
+                }
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let mut child = Command::new(exe)
+            .arg("--stream-session")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn stream session child: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            if let Err(err) = stdin.write_all(&payload).and_then(|()| stdin.flush()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to send session config to child: {err}"));
+            }
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "child stdout unavailable".to_owned())?;
+        *guard = Some(child);
+
+        let active_child_arc = Arc::clone(&state.active_child);
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(ev) = serde_json::from_str::<StreamChildEvent>(&line) {
+                    match ev {
+                        StreamChildEvent::Stats(dto) => {
+                            let _ = app_handle.emit("client-stats", dto);
+                        }
+                        StreamChildEvent::Error { error } => {
+                            let _ = app_handle.emit("client-error", error);
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut child_guard = active_child_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(mut c) = child_guard.take() {
+                    let _ = c.wait();
+                }
+            }
+
+            let _ = app_handle.emit(
+                "client-stats",
+                ClientStatsDto {
+                    connected: false,
+                    target_peer: None,
+                    fps: 0.0,
+                    rtt_ms: 0.0,
+                    transport: "Disconnected".to_owned(),
+                    fec_recovered: 0,
+                },
+            );
+        });
     }
 
-    let cfg = build_stream_config(&req).inspect_err(|_| {
-        state.client_active.store(false, Ordering::SeqCst);
-    })?;
+    Ok(())
+}
 
-    let identity = load_client_identity().inspect_err(|_| {
-        state.client_active.store(false, Ordering::SeqCst);
-    })?;
-
+/// Entrypoint for `desktop-ui.exe --stream-session` child process.
+///
+/// Reads serialized [`ConnectRequestDto`] from stdin (so secrets never appear on CLI args),
+/// runs [`ClientSession::connect_and_run`] on this child process's main thread, and streams
+/// [`StreamChildEvent`] JSON lines on stdout back to the parent Tauri process.
+pub fn run_stream_session_child() -> i32 {
+    let mut input_bytes = Vec::new();
+    if let Err(err) = std::io::stdin().read_to_end(&mut input_bytes) {
+        emit_child_error(&format!("failed to read session config: {err}"));
+        return 1;
+    }
+    let req: ConnectRequestDto = match serde_json::from_slice(&input_bytes) {
+        Ok(r) => r,
+        Err(err) => {
+            emit_child_error(&format!("invalid session config: {err}"));
+            return 1;
+        }
+    };
+    let cfg = match build_stream_config(&req) {
+        Ok(c) => c,
+        Err(err) => {
+            emit_child_error(&err);
+            return 1;
+        }
+    };
+    let identity = match load_client_identity() {
+        Ok(id) => id,
+        Err(err) => {
+            emit_child_error(&err);
+            return 1;
+        }
+    };
     let auth = ClientAuth {
         identity,
         secret: req.secret,
         totp_code: (!req.totp_code.trim().is_empty()).then(|| req.totp_code.trim().to_owned()),
     };
-
     let target_label = cfg.target_peer.to_string();
-    let active_flag = Arc::clone(&state.client_active);
-    let app_handle = app.clone();
 
-    std::thread::spawn(move || {
-        let stats_app = app_handle.clone();
-        let stats_peer = target_label.clone();
-        let res = ClientSession::connect_and_run(cfg, auth, move |stats: SessionStats| {
-            let _ = stats_app.emit(
-                "client-stats",
-                ClientStatsDto {
-                    connected: true,
-                    target_peer: Some(stats_peer.clone()),
-                    fps: stats.fps,
-                    rtt_ms: stats.rtt_ms,
-                    transport: format!("{:?}", stats.transport),
-                    fec_recovered: stats.fec_recovered,
-                },
-            );
+    let res = ClientSession::connect_and_run(cfg, auth, move |stats: SessionStats| {
+        let ev = StreamChildEvent::Stats(ClientStatsDto {
+            connected: true,
+            target_peer: Some(target_label.clone()),
+            fps: stats.fps,
+            rtt_ms: stats.rtt_ms,
+            transport: format!("{:?}", stats.transport),
+            fec_recovered: stats.fec_recovered,
         });
-
-        active_flag.store(false, Ordering::SeqCst);
-        let _ = app_handle.emit(
-            "client-stats",
-            ClientStatsDto {
-                connected: false,
-                target_peer: None,
-                fps: 0.0,
-                rtt_ms: 0.0,
-                transport: "Disconnected".to_owned(),
-                fec_recovered: 0,
-            },
-        );
-        if let Err(err) = res {
-            let _ = app_handle.emit("client-error", err.to_string());
-        }
+        emit_child_event(&ev);
     });
 
-    Ok(())
+    if let Err(err) = res {
+        emit_child_error(&err.to_string());
+        return 1;
+    }
+    0
+}
+
+fn emit_child_error(msg: &str) {
+    emit_child_event(&StreamChildEvent::Error {
+        error: msg.to_owned(),
+    });
+}
+
+fn emit_child_event(ev: &StreamChildEvent) {
+    if let Ok(line) = serde_json::to_string(ev) {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, "{line}");
+        let _ = lock.flush();
+    }
 }
 
 fn build_stream_config(req: &ConnectRequestDto) -> Result<StreamConfig, String> {
@@ -364,6 +488,8 @@ pub fn run() {
                         });
                     }
                     MENU_QUIT => {
+                        let state = app.state::<AppState>();
+                        terminate_active_client(&state.active_child);
                         app.exit(0);
                     }
                     _ => {}
@@ -377,10 +503,17 @@ pub fn run() {
                     ticker.tick().await;
                     let status = query_host_status().await;
                     update_tray_tooltip(&poll_app, &status);
+                    let _ = poll_app.emit("host-status", &status);
                 }
             });
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_host_status,
@@ -388,6 +521,7 @@ pub fn run() {
             disconnect_host_session,
             trigger_host_sas,
             connect_to_peer,
+            disconnect_client,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Unified Stream desktop UI");

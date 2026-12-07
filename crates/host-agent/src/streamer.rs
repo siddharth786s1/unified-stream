@@ -5,13 +5,22 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use core_input::{ClipboardWatcher, InputDispatcher, InputEvent, WindowsInputSink};
 use core_media::{acquire_with_recovery, DxgiCapturer, VideoCodec, VideoEncoder};
-use core_protocol::{ChannelId, PermissionFlags};
+use core_protocol::{ChannelId, ControlMessage, PermissionFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
 
 const MAX_AGENT_DATA_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_FPS: u32 = 60;
 const DEFAULT_BITRATE_BPS: u32 = 12_000_000;
+const MIN_BITRATE_BPS: u32 = 1_000_000;
+const MAX_BITRATE_BPS: u32 = 100_000_000;
+
+fn parse_video_codec(codec: &str) -> VideoCodec {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => VideoCodec::Hevc,
+        _ => VideoCodec::H264,
+    }
+}
 
 /// Permission-enforcing session input & clipboard router.
 pub struct SessionInputRouter {
@@ -122,13 +131,15 @@ pub async fn run_session_streamer(
     let mut router = SessionInputRouter::new(permissions, dispatcher, clipboard);
 
     let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (config_tx, config_rx) =
+        tokio::sync::watch::channel((VideoCodec::H264, DEFAULT_BITRATE_BPS));
     let view_allowed = permissions.contains(PermissionFlags::VIEW_SCREEN);
     let capture_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let capture_thread = if view_allowed {
         let stop_flag = std::sync::Arc::clone(&capture_stop);
         Some(std::thread::spawn(move || {
-            capture_encode_loop(video_tx, stop_flag);
+            capture_encode_loop(video_tx, config_rx, stop_flag);
         }))
     } else {
         None
@@ -183,6 +194,15 @@ pub async fn run_session_streamer(
                             let _ = router.apply_remote_clipboard(text);
                         }
                     }
+                    ChannelId::Control => {
+                        if let Ok(ControlMessage::StreamConfig(cfg)) =
+                            ControlMessage::decode_prost(payload)
+                        {
+                            let codec = parse_video_codec(&cfg.codec);
+                            let bitrate = cfg.max_bitrate_bps.clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS);
+                            let _ = config_tx.send((codec, bitrate));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -212,6 +232,7 @@ async fn write_agent_frame<W: AsyncWriteExt + Unpin>(
 
 fn capture_encode_loop(
     video_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    mut config_rx: tokio::sync::watch::Receiver<(VideoCodec, u32)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     if std::env::var_os("UNIFIED_STREAM_SYNTHETIC_VIDEO").is_some() {
@@ -236,7 +257,7 @@ fn capture_encode_loop(
             Err(_) => std::thread::sleep(Duration::from_millis(250)),
         }
     };
-    let mut encoder: Option<(u32, u32, VideoEncoder)> = None;
+    let mut encoder: Option<(u32, u32, VideoCodec, u32, VideoEncoder)> = None;
 
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let frame = match acquire_with_recovery(&mut capturer, 16) {
@@ -248,23 +269,20 @@ fn capture_encode_loop(
             }
         };
 
-        let needs_reinit = encoder
-            .as_ref()
-            .is_none_or(|(w, h, _)| *w != frame.width || *h != frame.height);
+        let (codec, bitrate_bps) = *config_rx.borrow_and_update();
+        let needs_reinit = encoder.as_ref().is_none_or(|(w, h, c, b, _)| {
+            *w != frame.width || *h != frame.height || *c != codec || *b != bitrate_bps
+        });
         if needs_reinit {
-            let Ok(enc) = VideoEncoder::new(
-                VideoCodec::H264,
-                frame.width,
-                frame.height,
-                DEFAULT_FPS,
-                DEFAULT_BITRATE_BPS,
-            ) else {
+            let Ok(enc) =
+                VideoEncoder::new(codec, frame.width, frame.height, DEFAULT_FPS, bitrate_bps)
+            else {
                 continue;
             };
-            encoder = Some((frame.width, frame.height, enc));
+            encoder = Some((frame.width, frame.height, codec, bitrate_bps, enc));
         }
 
-        if let Some((_, _, enc)) = encoder.as_mut() {
+        if let Some((_, _, _, _, enc)) = encoder.as_mut() {
             if let Ok(bytes) = enc.encode(&frame) {
                 if !bytes.is_empty() && video_tx.blocking_send(bytes).is_err() {
                     break;

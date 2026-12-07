@@ -1,14 +1,15 @@
 //! Client streaming session, D3D11/winit window loop, raw mouse capture, and telemetry.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_crypto::DeviceIdentity;
-use core_input::{InputEvent, MouseButton, ScanCode};
+use core_input::{ClipboardWatcher, InputEvent, MouseButton, ScanCode};
 use core_media::{D3d11Presenter, DecodedFrame, MediaError, VideoCodec, VideoDecoder};
-use core_net::{NetError, PeerConnection, TransportMode};
+use core_net::{LanDiscovery, NetError, PeerConnection, TransportMode};
 use core_protocol::{
     AuthResponse, ChannelId, ControlMessage, Disconnect, PeerId, PermissionFlags, Ping,
     ProtocolError, TriggerSas,
@@ -49,11 +50,6 @@ impl StreamConfig {
         if self.max_bitrate_bps == 0 {
             return Err(ClientError::InvalidConfig(
                 "max_bitrate_bps must be greater than zero".to_owned(),
-            ));
-        }
-        if self.direct_addr.is_none() && self.signal_url.trim().is_empty() {
-            return Err(ClientError::InvalidConfig(
-                "signal_url is required when direct_addr is not set".to_owned(),
             ));
         }
         Ok(())
@@ -238,6 +234,8 @@ impl ClientSession {
             hotkeys: HotkeyTracker::default(),
             focused: false,
             cursor_locked: false,
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
             result: Ok(()),
         };
 
@@ -302,6 +300,26 @@ impl ClientSession {
             }
         };
         let transport = conn.mode();
+
+        let stream_cfg = ControlMessage::StreamConfig(core_protocol::StreamConfig {
+            codec: codec_wire_name(cfg.codec).to_owned(),
+            max_bitrate_bps: cfg.max_bitrate_bps,
+        });
+        if let Err(err) = conn
+            .send_channel(ChannelId::Control, &stream_cfg.encode_prost())
+            .await
+        {
+            conn.close().await;
+            return Err(ClientError::Network(err));
+        }
+
+        let mut clipboard = if permissions.contains(PermissionFlags::CLIPBOARD) {
+            ClipboardWatcher::new().ok()
+        } else {
+            None
+        };
+        let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
+        clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let stop_gamepad = Arc::new(AtomicBool::new(false));
         let (gamepad_tx, mut gamepad_rx) = mpsc::unbounded_channel();
@@ -371,6 +389,14 @@ impl ClientSession {
                         }
                     }
                 }
+                _ = clip_tick.tick(), if clipboard.is_some() => {
+                    if let Some(text) = clipboard.as_mut().and_then(ClipboardWatcher::poll_text_change) {
+                        if let Err(err) = conn.send_channel(ChannelId::Clipboard, text.as_bytes()).await {
+                            exit_result = Err(ClientError::Network(err));
+                            break;
+                        }
+                    }
+                }
                 _ = stats_tick.tick() => {
                     let ping = ControlMessage::Ping(Ping {
                         timestamp_us: session_start.elapsed().as_micros() as u64,
@@ -422,6 +448,15 @@ impl ClientSession {
                                 }
                             }
                         }
+                        Ok((ChannelId::Clipboard, payload)) => {
+                            if permissions.contains(PermissionFlags::CLIPBOARD) {
+                                if let (Some(cb), Ok(text)) =
+                                    (clipboard.as_mut(), std::str::from_utf8(&payload))
+                                {
+                                    let _ = cb.set_text(text);
+                                }
+                            }
+                        }
                         Ok(_) => {}
                         Err(NetError::Disconnected) => break,
                         Err(err) => {
@@ -441,23 +476,53 @@ impl ClientSession {
     }
 }
 
+fn codec_wire_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+    }
+}
+
 async fn connect_peer(
     cfg: &StreamConfig,
     identity: &DeviceIdentity,
 ) -> Result<PeerConnection, ClientError> {
-    match cfg.direct_addr {
-        Some(addr) => PeerConnection::connect_direct_lan(addr, identity)
+    if let Some(addr) = cfg.direct_addr {
+        return PeerConnection::connect_direct_lan(addr, identity)
             .await
-            .map_err(ClientError::from),
-        None => PeerConnection::connect_via_signal(
-            &cfg.signal_url,
-            &cfg.pinned_server_key,
-            &cfg.target_peer,
-            identity,
-        )
-        .await
-        .map_err(ClientError::from),
+            .map_err(ClientError::from);
     }
+    if cfg.signal_url.trim().is_empty() {
+        let discovery = LanDiscovery::new()?;
+        let peers = discovery.discover(Duration::from_secs(2)).await?;
+        let discovered = peers
+            .into_iter()
+            .find(|p| p.peer_id == cfg.target_peer)
+            .ok_or_else(|| {
+                ClientError::Network(NetError::Mdns(format!(
+                    "peer {} not found on LAN via mDNS",
+                    cfg.target_peer
+                )))
+            })?;
+        let mut last_err = None;
+        for addr in discovered.addrs {
+            match PeerConnection::connect_direct_lan(addr, identity).await {
+                Ok(conn) => return Ok(conn),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        return Err(ClientError::Network(last_err.unwrap_or_else(|| {
+            NetError::Mdns(format!("no reachable LAN address for {}", cfg.target_peer))
+        })));
+    }
+    PeerConnection::connect_via_signal(
+        &cfg.signal_url,
+        &cfg.pinned_server_key,
+        &cfg.target_peer,
+        identity,
+    )
+    .await
+    .map_err(ClientError::from)
 }
 
 async fn wait_for_disconnect(cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>) {
@@ -566,6 +631,8 @@ struct ClientApp {
     hotkeys: HotkeyTracker,
     focused: bool,
     cursor_locked: bool,
+    pressed_keys: HashSet<ScanCode>,
+    pressed_buttons: HashSet<MouseButton>,
     result: Result<(), ClientError>,
 }
 
@@ -694,6 +761,14 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                 self.focused = focused;
                 if !focused {
                     self.hotkeys.reset();
+                    let keys: Vec<ScanCode> = self.pressed_keys.drain().collect();
+                    for sc in keys {
+                        self.send_input(InputEvent::KeyUp(sc));
+                    }
+                    let buttons: Vec<MouseButton> = self.pressed_buttons.drain().collect();
+                    for btn in buttons {
+                        self.send_input(InputEvent::MouseUp(btn));
+                    }
                 }
                 if let Some(window) = &self.window {
                     if focused {
@@ -706,6 +781,9 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if !self.focused {
+                    return;
+                }
                 let down = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
@@ -722,6 +800,11 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                         _ => {}
                     }
                     if let Some(sc) = keycode_to_scancode(code) {
+                        if down {
+                            self.pressed_keys.insert(sc);
+                        } else {
+                            self.pressed_keys.remove(&sc);
+                        }
                         let ev = if down {
                             InputEvent::KeyDown(sc)
                         } else {
@@ -732,15 +815,27 @@ impl ApplicationHandler<SessionWake> for ClientApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if !self.focused {
+                    return;
+                }
                 if let Some(btn) = map_mouse_button(button) {
                     let ev = match state {
-                        ElementState::Pressed => InputEvent::MouseDown(btn),
-                        ElementState::Released => InputEvent::MouseUp(btn),
+                        ElementState::Pressed => {
+                            self.pressed_buttons.insert(btn);
+                            InputEvent::MouseDown(btn)
+                        }
+                        ElementState::Released => {
+                            self.pressed_buttons.remove(&btn);
+                            InputEvent::MouseUp(btn)
+                        }
                     };
                     self.send_input(ev);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if !self.focused {
+                    return;
+                }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
                         ((x * 120.0).round() as i32, (y * 120.0).round() as i32)

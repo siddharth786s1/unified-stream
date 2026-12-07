@@ -68,5 +68,6 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 tokio-tungstenite = "0.30.0"
 totp-rs = { version = "6.0.0", features = ["gen_secret", "zeroize"] }
+webpki-roots = "0.26"
 x25519-dalek = { version = "3.0.0", features = ["getrandom"] }
 zeroize = "1.8"

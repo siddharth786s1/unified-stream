@@ -48,6 +48,7 @@ pub enum IpcMessage {
 pub enum IpcResponse {
     Status {
         peer_id: String,
+        lan_port: u16,
         session_active: bool,
         active_peer_pubkey: Option<[u8; 32]>,
         active_desktop: String,
@@ -198,10 +199,7 @@ async fn handle_ipc_client(mut pipe: NamedPipeServer, service: Arc<Mutex<HostSer
     let Ok(msg) = read_ipc_frame::<_, IpcMessage>(&mut pipe).await else {
         return;
     };
-    let resp = {
-        let mut guard = service.lock().await;
-        guard.handle_ipc(msg)
-    };
+    let resp = HostServiceLoop::handle_ipc_async(&service, msg).await;
     let _ = write_ipc_frame(&mut pipe, &resp).await;
 }
 

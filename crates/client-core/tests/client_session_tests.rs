@@ -72,17 +72,14 @@ fn base_config(direct_addr: Option<SocketAddr>) -> StreamConfig {
 }
 
 #[test]
-fn stream_config_validation_rejects_invalid_bitrate_and_missing_signal_url() {
+fn stream_config_validation_rejects_zero_bitrate_and_allows_mdns_or_direct() {
     let mut cfg = base_config(None);
     cfg.max_bitrate_bps = 0;
     assert!(matches!(cfg.validate(), Err(ClientError::InvalidConfig(_))));
 
     let mut cfg2 = base_config(None);
     cfg2.signal_url = "   ".to_owned();
-    assert!(matches!(
-        cfg2.validate(),
-        Err(ClientError::InvalidConfig(_))
-    ));
+    assert!(cfg2.validate().is_ok());
 
     let mut cfg3 = base_config(Some("127.0.0.1:9000".parse().unwrap()));
     cfg3.signal_url.clear();
@@ -193,14 +190,20 @@ async fn client_session_handshake_stats_telemetry_and_clean_disconnect() {
                 .unwrap();
         }
 
-        // Answer Ping with Pong and observe Disconnect.
+        // Answer Ping with Pong, verify StreamConfig, and observe Disconnect.
         let mut saw_disconnect = false;
+        let mut saw_stream_config = false;
         while let Ok(Ok((ch, payload))) =
             tokio::time::timeout(Duration::from_secs(3), conn.recv_channel()).await
         {
             if ch == ChannelId::Control {
                 if let Ok(msg) = ControlMessage::decode_prost(&payload) {
                     match msg {
+                        ControlMessage::StreamConfig(sc) => {
+                            assert_eq!(sc.codec, "h264");
+                            assert_eq!(sc.max_bitrate_bps, 12_000_000);
+                            saw_stream_config = true;
+                        }
                         ControlMessage::Ping(p) => {
                             let pong = ControlMessage::Pong(Pong {
                                 timestamp_us: p.timestamp_us,
@@ -218,6 +221,10 @@ async fn client_session_handshake_stats_telemetry_and_clean_disconnect() {
                 }
             }
         }
+        assert!(
+            saw_stream_config,
+            "host must receive ControlMessage::StreamConfig"
+        );
         assert!(
             saw_disconnect,
             "host must receive ControlMessage::Disconnect"

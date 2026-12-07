@@ -193,10 +193,12 @@ fn build_tls_config(pinned_server_key: &[u8; 32]) -> Result<Arc<ClientConfig>, N
         return Ok(Arc::new(cfg));
     }
 
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| NetError::Tls(e.to_string()))?
-        .with_root_certificates(RootCertStore::empty())
+        .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(Arc::new(cfg))
 }

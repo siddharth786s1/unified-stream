@@ -292,7 +292,7 @@ impl AgentHandle for StdChildHandle {
     }
 
     fn terminate(&mut self) {
-        for _ in 0..10 {
+        for _ in 0..25 {
             if matches!(self.0.try_wait(), Ok(Some(_))) {
                 return;
             }
@@ -335,7 +335,7 @@ impl AgentHandle for Win32ProcessHandle {
             // SAFETY: `self.handle` is a valid process handle. Give host-agent a brief window
             // to observe pipe EOF and run `InputDispatcher::release_all()` before forcing exit.
             unsafe {
-                if WaitForSingleObject(self.handle, 250) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(self.handle, 500) != WAIT_OBJECT_0 {
                     let _ = TerminateProcess(self.handle, 0);
                     let _ = WaitForSingleObject(self.handle, 1000);
                 }

@@ -649,7 +649,27 @@ impl HostSignalRunner {
         identity: DeviceIdentity,
         relay_region: String,
     ) -> Result<Self, NetError> {
-        let mut ws = connect_ws(signal_url, pinned_server_key, None).await?;
+        Self::connect_with_options(
+            signal_url,
+            pinned_server_key,
+            peer_id,
+            identity,
+            relay_region,
+            ConnectOptions::default(),
+        )
+        .await
+    }
+
+    /// Connects to `signal_url` using custom [`ConnectOptions`], registers `peer_id`, and awaits `RegisterAck`.
+    pub async fn connect_with_options(
+        signal_url: &str,
+        pinned_server_key: &[u8; 32],
+        peer_id: PeerId,
+        identity: DeviceIdentity,
+        relay_region: String,
+        options: ConnectOptions,
+    ) -> Result<Self, NetError> {
+        let mut ws = connect_ws(signal_url, pinned_server_key, options.tls_config).await?;
         let pubkey = identity.pubkey_bytes();
         let reg_payload = registration_payload(&peer_id, &pubkey);
         let signature = identity.sign(&reg_payload);

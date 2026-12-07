@@ -46,9 +46,13 @@ export function App() {
 
   useEffect(() => {
     void refreshStatus();
-    const timer = setInterval(() => {
-      void refreshStatus();
-    }, 2000);
+
+    let unlistenStatus: (() => void) | undefined;
+    void listen<HostStatus>("host-status", (event) => {
+      setStatus(event.payload);
+    }).then((fn) => {
+      unlistenStatus = fn;
+    });
 
     let unlistenStats: (() => void) | undefined;
     void listen<ClientStatsView>("client-stats", (event) => {
@@ -65,7 +69,7 @@ export function App() {
     });
 
     return () => {
-      clearInterval(timer);
+      if (unlistenStatus) unlistenStatus();
       if (unlistenStats) unlistenStats();
       if (unlistenError) unlistenError();
     };
