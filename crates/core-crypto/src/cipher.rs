@@ -30,6 +30,8 @@ pub struct SessionCipher {
     rx_dir: u8,
     tx_counters: Box<[u64; CHANNEL_COUNT]>,
     rx_next_counters: Box<[u64; CHANNEL_COUNT]>,
+    rx_window_highest: Box<[u64; CHANNEL_COUNT]>,
+    rx_window_bitmap: Box<[u64; CHANNEL_COUNT]>,
 }
 
 impl SessionCipher {
@@ -154,6 +156,8 @@ impl SessionCipher {
             rx_dir,
             tx_counters: Box::new([0u64; CHANNEL_COUNT]),
             rx_next_counters: Box::new([0u64; CHANNEL_COUNT]),
+            rx_window_highest: Box::new([0u64; CHANNEL_COUNT]),
+            rx_window_bitmap: Box::new([0u64; CHANNEL_COUNT]),
         })
     }
 
@@ -230,6 +234,66 @@ impl SessionCipher {
             CryptoError::DecryptionFailed(format!("nonce counter overflow on channel {channel}"))
         })?;
         self.rx_next_counters[channel as usize] = next_expected;
+
+        Ok(plaintext)
+    }
+
+    /// Verifies and decrypts `ct` on `channel` with `aad`, enforcing a 64-packet sliding
+    /// anti-replay window after tag verification succeeds (for unordered UDP datagrams).
+    pub fn decrypt_windowed(
+        &mut self,
+        channel: u8,
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        if ct.len() < COUNTER_PREFIX_LEN + TAG_LEN {
+            return Err(CryptoError::DecryptionFailed(format!(
+                "ciphertext truncated: expected at least {} bytes, got {}",
+                COUNTER_PREFIX_LEN + TAG_LEN,
+                ct.len()
+            )));
+        }
+
+        let mut counter_bytes = [0u8; COUNTER_PREFIX_LEN];
+        counter_bytes.copy_from_slice(&ct[..COUNTER_PREFIX_LEN]);
+        let counter = u64::from_be_bytes(counter_bytes);
+
+        let nonce = Self::build_nonce(self.rx_dir, channel, counter);
+        let plaintext = self
+            .rx_cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ct[COUNTER_PREFIX_LEN..],
+                    aad,
+                },
+            )
+            .map_err(|_| {
+                CryptoError::DecryptionFailed("AES-256-GCM authentication failed".into())
+            })?;
+
+        let ch = channel as usize;
+        let highest = self.rx_window_highest[ch];
+        let bitmap = self.rx_window_bitmap[ch];
+        if counter > highest {
+            let shift = counter - highest;
+            self.rx_window_bitmap[ch] = if shift >= 64 {
+                1u64
+            } else {
+                (bitmap << shift) | 1u64
+            };
+            self.rx_window_highest[ch] = counter;
+        } else {
+            let diff = highest - counter;
+            if diff >= 64 || ((bitmap >> diff) & 1) != 0 {
+                return Err(CryptoError::ReplayOrOutOfOrder {
+                    channel,
+                    expected_min: highest.saturating_sub(63),
+                    received: counter,
+                });
+            }
+            self.rx_window_bitmap[ch] = bitmap | (1u64 << diff);
+        }
 
         Ok(plaintext)
     }

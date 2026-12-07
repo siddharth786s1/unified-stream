@@ -29,6 +29,7 @@ core-protocol = { path = "crates/core-protocol" }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+mdns-sd = "0.22.1"
 prost = "0.14.6"
 rand = "0.10.4"
 rcgen = "0.13"

@@ -6,6 +6,21 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+core-crypto.workspace = true
 core-protocol.workspace = true
+futures-util.workspace = true
+mdns-sd.workspace = true
+rand.workspace = true
 reed-solomon-erasure.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+stun.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+rcgen.workspace = true
+signal-relay = { path = "../signal-relay" }

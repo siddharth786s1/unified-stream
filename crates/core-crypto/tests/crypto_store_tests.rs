@@ -514,3 +514,76 @@ fn device_identity_load_or_generate_concurrent_access_is_atomic() {
     );
     assert_eq!(entries[0], "device.key");
 }
+
+#[test]
+fn session_cipher_decrypt_windowed_allows_reordering_within_64_and_rejects_replay_or_stale() {
+    let transcript = b"windowed-udp-test-v1";
+    let alice_secret = EphemeralSecret::random();
+    let alice_pub = X25519PublicKey::from(&alice_secret).to_bytes();
+    let bob_secret = EphemeralSecret::random();
+    let bob_pub = X25519PublicKey::from(&bob_secret).to_bytes();
+
+    let mut alice = SessionCipher::from_x25519_with_role(alice_secret, bob_pub, transcript, true)
+        .expect("alice cipher");
+    let mut bob = SessionCipher::from_x25519_with_role(bob_secret, alice_pub, transcript, false)
+        .expect("bob cipher");
+
+    let mut packets = Vec::new();
+    for i in 0..70u32 {
+        let pt = format!("pkt-{i}");
+        packets.push(alice.encrypt(1, b"vid", pt.as_bytes()).expect("encrypt"));
+    }
+
+    // Deliver pkt 0, then pkt 3, then pkt 1, then pkt 2 (out of order within window).
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[0]).unwrap(),
+        b"pkt-0"
+    );
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[3]).unwrap(),
+        b"pkt-3"
+    );
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[1]).unwrap(),
+        b"pkt-1"
+    );
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[2]).unwrap(),
+        b"pkt-2"
+    );
+
+    // Replay of pkt 1 must fail.
+    assert!(matches!(
+        bob.decrypt_windowed(1, b"vid", &packets[1]),
+        Err(CryptoError::ReplayOrOutOfOrder { .. })
+    ));
+
+    // Jump forward to pkt 69 (highest = 69, valid window is [6..=69]).
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[69]).unwrap(),
+        b"pkt-69"
+    );
+    // pkt 6 is at diff = 63 (still inside 64-bit window).
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[6]).unwrap(),
+        b"pkt-6"
+    );
+    // pkt 5 is at diff = 64 (outside 64-bit window -> rejected).
+    assert!(matches!(
+        bob.decrypt_windowed(1, b"vid", &packets[5]),
+        Err(CryptoError::ReplayOrOutOfOrder { .. })
+    ));
+
+    // Tampered high-counter packet fails auth and does not advance window.
+    let mut forged = packets[69].clone();
+    forged[0..8].copy_from_slice(&9999u64.to_be_bytes());
+    assert!(matches!(
+        bob.decrypt_windowed(1, b"vid", &forged),
+        Err(CryptoError::DecryptionFailed(_))
+    ));
+    // pkt 7 is still inside the un-advanced window [6..=69].
+    assert_eq!(
+        bob.decrypt_windowed(1, b"vid", &packets[7]).unwrap(),
+        b"pkt-7"
+    );
+}
