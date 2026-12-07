@@ -1,1 +1,243 @@
-fn main() {}
+//! `host-service` (`UnifiedStreamHost`) Windows Service & `--console` dev runner.
+
+use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use core_crypto::{AuthPolicy, DeviceIdentity, HostStore};
+use core_net::HostLanListener;
+use host_service::ipc_server::{IpcMessage, IpcServer, DEFAULT_IPC_PIPE_NAME};
+use host_service::service_loop::{handle_incoming_peer, HostServiceLoop};
+use host_service::session_mgr::{
+    default_data_dir, detect_input_desktop, ensure_secure_data_dir, Win32SasInvoker,
+    WindowsAgentSpawner,
+};
+use tokio::sync::{mpsc, Mutex};
+use windows_service::service::{
+    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+};
+use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::{define_windows_service, service_dispatcher};
+
+const SERVICE_NAME: &str = "UnifiedStreamHost";
+
+#[derive(Debug, Clone)]
+struct CliConfig {
+    console: bool,
+    data_dir: PathBuf,
+    pipe_name: String,
+    lan_port: u16,
+    pin: Option<String>,
+}
+
+impl CliConfig {
+    fn from_args() -> Self {
+        let mut args = std::env::args().skip(1);
+        let mut console = false;
+        let mut data_dir = default_data_dir();
+        let mut pipe_name = DEFAULT_IPC_PIPE_NAME.to_owned();
+        let mut lan_port = 0u16;
+        let mut pin = None;
+
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--console" => console = true,
+                "--data-dir" => {
+                    if let Some(val) = args.next() {
+                        data_dir = PathBuf::from(val);
+                    }
+                }
+                "--pipe" => {
+                    if let Some(val) = args.next() {
+                        pipe_name = val;
+                    }
+                }
+                "--lan-port" => {
+                    if let Some(val) = args.next() {
+                        if let Ok(port) = val.parse::<u16>() {
+                            lan_port = port;
+                        }
+                    }
+                }
+                "--pin" => {
+                    pin = args.next();
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            console,
+            data_dir,
+            pipe_name,
+            lan_port,
+            pin,
+        }
+    }
+}
+
+define_windows_service!(ffi_service_main, windows_service_main);
+
+fn windows_service_main(_arguments: Vec<OsString>) {
+    let cfg = CliConfig::from_args();
+    if let Err(err) = run_as_windows_service(cfg) {
+        eprintln!("UnifiedStreamHost service error: {err:#}");
+    }
+}
+
+fn run_as_windows_service(cfg: CliConfig) -> Result<()> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel::<ServiceEvent>();
+    let tx_handler = event_tx.clone();
+
+    let status_handle =
+        service_control_handler::register(
+            SERVICE_NAME,
+            move |control_event| match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    let _ = tx_handler.send(ServiceEvent::Stop);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::SessionChange(_) => {
+                    let _ = tx_handler.send(ServiceEvent::DesktopCheck);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            },
+        )?;
+
+    status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Running,
+        controls_accepted: ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::SESSION_CHANGE,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    })?;
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let run_res = rt.block_on(run_service_runtime(cfg, false, event_rx));
+
+    let _ = status_handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: if run_res.is_ok() {
+            ServiceExitCode::Win32(0)
+        } else {
+            ServiceExitCode::ServiceSpecific(1)
+        },
+        checkpoint: 0,
+        wait_hint: Duration::default(),
+        process_id: None,
+    });
+
+    run_res
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ServiceEvent {
+    Stop,
+    DesktopCheck,
+}
+
+async fn run_service_runtime(
+    cfg: CliConfig,
+    console_mode: bool,
+    mut event_rx: mpsc::UnboundedReceiver<ServiceEvent>,
+) -> Result<()> {
+    ensure_secure_data_dir(&cfg.data_dir, !console_mode)?;
+
+    let identity = DeviceIdentity::load_or_generate(&cfg.data_dir.join("device_key"))?;
+    let store = HostStore::open(&cfg.data_dir.join("host.db"))?;
+    let auth_policy: AuthPolicy = store.load_auth_policy(cfg.pin)?;
+
+    let spawner = Arc::new(WindowsAgentSpawner::new(console_mode));
+    let sas = Arc::new(Win32SasInvoker);
+    let service = Arc::new(Mutex::new(HostServiceLoop::new(
+        identity.clone(),
+        store,
+        auth_policy,
+        spawner,
+        sas,
+        cfg.data_dir.clone(),
+    )));
+
+    let ipc_server = IpcServer::bind(&cfg.pipe_name, !console_mode)?;
+    let ipc_svc = Arc::clone(&service);
+    let ipc_task = tokio::spawn(async move {
+        ipc_server.serve_once_loop(ipc_svc).await;
+    });
+
+    let lan_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), cfg.lan_port);
+    let lan_listener = HostLanListener::bind(lan_addr).await?;
+    let lan_svc = Arc::clone(&service);
+    let lan_identity = identity.clone();
+    let lan_task = tokio::spawn(async move {
+        loop {
+            match lan_listener.accept(&lan_identity).await {
+                Ok(conn) => {
+                    let svc = Arc::clone(&lan_svc);
+                    tokio::spawn(async move {
+                        handle_incoming_peer(svc, conn).await;
+                    });
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    });
+
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            ev = event_rx.recv() => {
+                match ev {
+                    Some(ServiceEvent::Stop) | None => break,
+                    Some(ServiceEvent::DesktopCheck) => {
+                        let desktop = detect_input_desktop();
+                        let mut guard = service.lock().await;
+                        let _ = guard.handle_ipc(IpcMessage::DesktopChanged { desktop });
+                    }
+                }
+            }
+            _ = poll_tick.tick() => {
+                let desktop = detect_input_desktop();
+                let mut guard = service.lock().await;
+                guard.poll_agent_exit();
+                if guard.current_desktop() != desktop {
+                    let _ = guard.handle_ipc(IpcMessage::DesktopChanged { desktop });
+                }
+            }
+        }
+    }
+
+    ipc_task.abort();
+    lan_task.abort();
+    service.lock().await.end_active_session();
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cfg = CliConfig::from_args();
+    if cfg.console {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async move {
+            let ctrl_tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = ctrl_tx.send(ServiceEvent::Stop);
+            });
+            run_service_runtime(cfg, true, rx).await
+        })
+    } else {
+        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+            .map_err(|e| anyhow::anyhow!("service_dispatcher::start failed: {e}"))
+    }
+}
