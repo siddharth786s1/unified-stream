@@ -172,7 +172,12 @@ pub async fn punch_udp(
                         if &buf[..13] == PUNCH_PING_PREFIX {
                             let _ = socket.send_to(&pong_pkt, peer_addr).await;
                         } else if &buf[..13] == PUNCH_PONG_PREFIX {
-                            let _ = socket.send_to(&pong_pkt, peer_addr).await;
+                            for i in 0..3 {
+                                let _ = socket.send_to(&pong_pkt, peer_addr).await;
+                                if i < 2 {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
                             return Ok(peer_addr);
                         }
                     }

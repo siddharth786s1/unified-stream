@@ -36,6 +36,10 @@ const HANDSHAKE_LEN: usize = 4 + 32 + 32 + 16 + 64;
 const UDP_HS_ACK_PREFIX: &[u8; 9] = b"US_HS_ACK";
 const UDP_HS_ACK_LEN: usize = 9 + 16;
 
+const MAX_HANDSHAKE_FRAME_LEN: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SIGNAL_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 const PKT_VIDEO_FEC: u8 = 0x01;
 const PKT_ARQ_DATA: u8 = 0x02;
 const PKT_ARQ_ACK: u8 = 0x03;
@@ -45,6 +49,9 @@ const FEC_PARITY_SHARDS: usize = 2;
 const FEC_MAX_INFLIGHT_FRAMES: usize = 32;
 const ARQ_RTO: Duration = Duration::from_millis(25);
 const ARQ_TICK: Duration = Duration::from_millis(10);
+const UDP_BURST_BATCH: usize = 8;
+const UDP_PACING_INTERVAL: Duration = Duration::from_micros(250);
+const VIDEO_CHANNEL_CAP: usize = 64;
 
 /// Active underlying transport mode for a [`PeerConnection`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +95,8 @@ pub struct PeerConnection {
     mode: TransportMode,
     remote_pubkey: [u8; 32],
     tx: mpsc::Sender<(ChannelId, Vec<u8>)>,
-    rx: mpsc::Receiver<(ChannelId, Vec<u8>)>,
+    reliable_rx: mpsc::UnboundedReceiver<(ChannelId, Vec<u8>)>,
+    video_rx: mpsc::Receiver<Vec<u8>>,
     _task: JoinHandle<()>,
 }
 
@@ -152,21 +160,35 @@ impl PeerConnection {
         };
         send_control(&mut ws, &ControlMessage::SessionOffer(offer)).await?;
 
-        let answer = loop {
-            match recv_control(&mut ws).await? {
-                ControlMessage::SessionAnswer(ans) if ans.request_id == request_id => break ans,
-                ControlMessage::PeerOffline(off) if off.request_id == request_id => {
-                    return Err(NetError::PeerOffline(off.peer_id));
+        let answer = tokio::time::timeout(SIGNAL_ANSWER_TIMEOUT, async {
+            loop {
+                match recv_control(&mut ws).await? {
+                    ControlMessage::SessionAnswer(ans) if ans.request_id == request_id => {
+                        return Ok(ans);
+                    }
+                    ControlMessage::PeerOffline(off) if off.request_id == request_id => {
+                        return Err(NetError::PeerOffline(off.peer_id));
+                    }
+                    ControlMessage::HostBusy(busy) if busy.request_id == request_id => {
+                        return Err(NetError::HostBusy(busy.peer_id));
+                    }
+                    ControlMessage::Disconnect(disc) => {
+                        return Err(NetError::Signaling(disc.reason));
+                    }
+                    _ => continue,
                 }
-                ControlMessage::HostBusy(busy) if busy.request_id == request_id => {
-                    return Err(NetError::HostBusy(busy.peer_id));
-                }
-                ControlMessage::Disconnect(disc) => {
-                    return Err(NetError::Signaling(disc.reason));
-                }
-                _ => continue,
             }
-        };
+        })
+        .await
+        .map_err(|_| NetError::Timeout("timed out awaiting SessionAnswer".into()))??;
+
+        if answer.host_peer_id != target_peer.as_str() {
+            return Err(NetError::Handshake(format!(
+                "SessionAnswer host_peer_id '{}' did not match target '{}'",
+                answer.host_peer_id,
+                target_peer.as_str()
+            )));
+        }
 
         let host_pubkey = verify_answer_signature(&answer, &client_pubkey)?;
         let (session_token, relay_session_id) =
@@ -183,14 +205,14 @@ impl PeerConnection {
                 .await
                 {
                     sock.connect(peer_addr).await?;
-                    return Self::from_udp_initiator(sock, identity).await;
+                    return Self::from_udp_initiator(sock, identity, Some(host_pubkey)).await;
                 }
             }
         }
 
         let relay_url = relay_url_from_signal(signal_url, &relay_session_id)?;
         let relay_ws = connect_ws(&relay_url, pinned_server_key, options.tls_config).await?;
-        Self::from_ws_initiator(relay_ws, identity).await
+        Self::from_ws_initiator(relay_ws, identity, Some(host_pubkey)).await
     }
 
     /// Connects directly to a LAN host listening at `addr` without any signaling server.
@@ -205,10 +227,15 @@ impl PeerConnection {
         let local_x_pub = X25519PublicKey::from(&local_x).to_bytes();
         let client_nonce: [u8; 16] = rand::rng().random();
         let client_hello = encode_hello(identity, &local_x_pub, &client_nonce, None);
-        write_tcp_frame(&mut stream, &client_hello).await?;
 
-        let host_hello_bytes = read_tcp_frame(&mut stream).await?;
-        let host_hello = decode_and_verify_hello(&host_hello_bytes, Some(&client_nonce))?;
+        let host_hello_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            write_tcp_frame(&mut stream, &client_hello).await?;
+            read_tcp_frame_bounded(&mut stream, MAX_HANDSHAKE_FRAME_LEN).await
+        })
+        .await
+        .map_err(|_| NetError::Timeout("LAN handshake timed out".into()))??;
+
+        let host_hello = decode_and_verify_hello(&host_hello_bytes, Some(&client_nonce), None)?;
 
         let transcript = build_transcript(
             &identity.pubkey_bytes(),
@@ -237,9 +264,30 @@ impl PeerConnection {
             .map_err(|_| NetError::Disconnected)
     }
 
-    /// Receives the next decrypted, reassembled/reordered `(ChannelId, payload)` from the peer.
+    /// Receives the next decrypted, reassembled/reordered `(ChannelId, payload)` from the peer,
+    /// prioritizing reliable channels (`Input`, `Control`, `Clipboard`) over `Video`.
     pub async fn recv_channel(&mut self) -> Result<(ChannelId, Vec<u8>), NetError> {
-        self.rx.recv().await.ok_or(NetError::Disconnected)
+        tokio::select! {
+            biased;
+            maybe_rel = self.reliable_rx.recv() => {
+                match maybe_rel {
+                    Some(item) => Ok(item),
+                    None => match self.video_rx.recv().await {
+                        Some(frame) => Ok((ChannelId::Video, frame)),
+                        None => Err(NetError::Disconnected),
+                    },
+                }
+            }
+            maybe_vid = self.video_rx.recv() => {
+                match maybe_vid {
+                    Some(frame) => Ok((ChannelId::Video, frame)),
+                    None => match self.reliable_rx.recv().await {
+                        Some(item) => Ok(item),
+                        None => Err(NetError::Disconnected),
+                    },
+                }
+            }
+        }
     }
 
     /// Returns the active [`TransportMode`] (`LanDirect`, `P2pUdp`, or `RelayTls`).
@@ -255,6 +303,7 @@ impl PeerConnection {
     async fn from_udp_initiator(
         sock: UdpSocket,
         identity: &DeviceIdentity,
+        expected_remote_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
         let local_x = EphemeralSecret::random();
         let local_x_pub = X25519PublicKey::from(&local_x).to_bytes();
@@ -263,7 +312,7 @@ impl PeerConnection {
 
         let mut buf = [0u8; 2048];
         let mut interval = tokio::time::interval(Duration::from_millis(40));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
         let host_hello = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -276,8 +325,13 @@ impl PeerConnection {
                 }
                 recv_res = tokio::time::timeout(remaining, sock.recv(&mut buf)) => {
                     match recv_res {
+                        Ok(Ok(len)) if is_punch_packet(&buf[..len]) => continue,
                         Ok(Ok(len)) if len == HANDSHAKE_LEN && &buf[..4] == HANDSHAKE_MAGIC => {
-                            if let Ok(hello) = decode_and_verify_hello(&buf[..len], Some(&client_nonce)) {
+                            if let Ok(hello) = decode_and_verify_hello(
+                                &buf[..len],
+                                Some(&client_nonce),
+                                expected_remote_pubkey,
+                            ) {
                                 break hello;
                             }
                         }
@@ -307,21 +361,28 @@ impl PeerConnection {
         );
         let cipher =
             SessionCipher::from_x25519_with_role(local_x, host_hello.x_pubkey, &transcript, true)?;
+        let mux = MuxState::new(cipher, true);
+        let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = mpsc::channel(VIDEO_CHANNEL_CAP);
 
         Ok(spawn_udp_connection(
             host_hello.ed_pubkey,
             sock,
-            cipher,
-            VecDeque::new(),
+            mux,
+            reliable_tx,
+            reliable_rx,
+            video_tx,
+            video_rx,
         ))
     }
 
     async fn from_udp_responder(
         sock: UdpSocket,
         identity: &DeviceIdentity,
+        expected_remote_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
         let mut buf = [0u8; 2048];
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
         let client_hello = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -329,8 +390,11 @@ impl PeerConnection {
                 return Err(NetError::Timeout("UDP handshake timed out".into()));
             }
             match tokio::time::timeout(remaining, sock.recv(&mut buf)).await {
+                Ok(Ok(len)) if is_punch_packet(&buf[..len]) => continue,
                 Ok(Ok(len)) if len == HANDSHAKE_LEN && &buf[..4] == HANDSHAKE_MAGIC => {
-                    if let Ok(hello) = decode_and_verify_hello(&buf[..len], None) {
+                    if let Ok(hello) =
+                        decode_and_verify_hello(&buf[..len], None, expected_remote_pubkey)
+                    {
                         break hello;
                     }
                 }
@@ -352,41 +416,6 @@ impl PeerConnection {
         );
         let _ = sock.send(&host_hello).await;
 
-        let mut initial_rx = VecDeque::new();
-        let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut resend_tick = tokio::time::interval(Duration::from_millis(40));
-        loop {
-            let remaining = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(NetError::Timeout("UDP handshake ack timed out".into()));
-            }
-            tokio::select! {
-                _ = resend_tick.tick() => {
-                    let _ = sock.send(&host_hello).await;
-                }
-                recv_res = tokio::time::timeout(remaining, sock.recv(&mut buf)) => {
-                    match recv_res {
-                        Ok(Ok(len)) if len == UDP_HS_ACK_LEN && &buf[..9] == UDP_HS_ACK_PREFIX => {
-                            if buf[9..UDP_HS_ACK_LEN] == host_nonce {
-                                break;
-                            }
-                        }
-                        Ok(Ok(len)) if len == HANDSHAKE_LEN && &buf[..4] == HANDSHAKE_MAGIC => {
-                            let _ = sock.send(&host_hello).await;
-                        }
-                        Ok(Ok(len)) if len > 2 && matches!(buf[0], PKT_VIDEO_FEC | PKT_ARQ_DATA | PKT_ARQ_ACK) => {
-                            initial_rx.push_back(buf[..len].to_vec());
-                            break;
-                        }
-                        Ok(Ok(_)) => continue,
-                        Ok(Err(err)) if is_transient_udp_error(&err) => continue,
-                        Ok(Err(err)) => return Err(err.into()),
-                        Err(_) => return Err(NetError::Timeout("UDP handshake ack timed out".into())),
-                    }
-                }
-            }
-        }
-
         let transcript = build_transcript(
             &client_hello.ed_pubkey,
             &client_hello.x_pubkey,
@@ -401,29 +430,86 @@ impl PeerConnection {
             &transcript,
             false,
         )?;
+        let mut mux = MuxState::new(cipher, true);
+        let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = mpsc::channel(VIDEO_CHANNEL_CAP);
+
+        let ack_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        let mut resend_tick = tokio::time::interval(Duration::from_millis(40));
+        loop {
+            let remaining = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetError::Timeout("UDP handshake ack timed out".into()));
+            }
+            tokio::select! {
+                _ = resend_tick.tick() => {
+                    let _ = sock.send(&host_hello).await;
+                }
+                recv_res = tokio::time::timeout(remaining, sock.recv(&mut buf)) => {
+                    match recv_res {
+                        Ok(Ok(len)) if is_punch_packet(&buf[..len]) => continue,
+                        Ok(Ok(len)) if len == UDP_HS_ACK_LEN && &buf[..9] == UDP_HS_ACK_PREFIX => {
+                            if buf[9..UDP_HS_ACK_LEN] == host_nonce {
+                                break;
+                            }
+                        }
+                        Ok(Ok(len)) if len == HANDSHAKE_LEN && &buf[..4] == HANDSHAKE_MAGIC => {
+                            let _ = sock.send(&host_hello).await;
+                        }
+                        Ok(Ok(len)) => {
+                            match mux.handle_inbound(&buf[..len], &reliable_tx, &video_tx)? {
+                                InboundOutcome::Authenticated(maybe_ack) => {
+                                    if let Some(ack) = maybe_ack {
+                                        let _ = sock.send(&ack).await;
+                                    }
+                                    break;
+                                }
+                                InboundOutcome::Ignored => continue,
+                            }
+                        }
+                        Ok(Err(err)) if is_transient_udp_error(&err) => continue,
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => return Err(NetError::Timeout("UDP handshake ack timed out".into())),
+                    }
+                }
+            }
+        }
 
         Ok(spawn_udp_connection(
             client_hello.ed_pubkey,
             sock,
-            cipher,
-            initial_rx,
+            mux,
+            reliable_tx,
+            reliable_rx,
+            video_tx,
+            video_rx,
         ))
     }
 
     async fn from_ws_initiator(
         mut ws: WsStream,
         identity: &DeviceIdentity,
+        expected_remote_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
         let local_x = EphemeralSecret::random();
         let local_x_pub = X25519PublicKey::from(&local_x).to_bytes();
         let client_nonce: [u8; 16] = rand::rng().random();
         let client_hello = encode_hello(identity, &local_x_pub, &client_nonce, None);
-        ws.send(WsMessage::Binary(client_hello.into()))
-            .await
-            .map_err(|e| NetError::Signaling(format!("relay send failed: {e}")))?;
 
-        let host_hello_bytes = read_ws_binary(&mut ws).await?;
-        let host_hello = decode_and_verify_hello(&host_hello_bytes, Some(&client_nonce))?;
+        let host_hello_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            ws.send(WsMessage::Binary(client_hello.into()))
+                .await
+                .map_err(|e| NetError::Signaling(format!("relay send failed: {e}")))?;
+            read_ws_binary_bounded(&mut ws, MAX_HANDSHAKE_FRAME_LEN).await
+        })
+        .await
+        .map_err(|_| NetError::Timeout("relay handshake timed out".into()))??;
+
+        let host_hello = decode_and_verify_hello(
+            &host_hello_bytes,
+            Some(&client_nonce),
+            expected_remote_pubkey,
+        )?;
 
         let transcript = build_transcript(
             &identity.pubkey_bytes(),
@@ -442,9 +528,17 @@ impl PeerConnection {
     async fn from_ws_responder(
         mut ws: WsStream,
         identity: &DeviceIdentity,
+        expected_remote_pubkey: Option<[u8; 32]>,
     ) -> Result<Self, NetError> {
-        let client_hello_bytes = read_ws_binary(&mut ws).await?;
-        let client_hello = decode_and_verify_hello(&client_hello_bytes, None)?;
+        let client_hello_bytes = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_ws_binary_bounded(&mut ws, MAX_HANDSHAKE_FRAME_LEN),
+        )
+        .await
+        .map_err(|_| NetError::Timeout("relay handshake timed out".into()))??;
+
+        let client_hello =
+            decode_and_verify_hello(&client_hello_bytes, None, expected_remote_pubkey)?;
 
         let local_x = EphemeralSecret::random();
         let local_x_pub = X25519PublicKey::from(&local_x).to_bytes();
@@ -455,9 +549,14 @@ impl PeerConnection {
             &host_nonce,
             Some(&client_hello.nonce),
         );
-        ws.send(WsMessage::Binary(host_hello.into()))
-            .await
-            .map_err(|e| NetError::Signaling(format!("relay send failed: {e}")))?;
+
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            ws.send(WsMessage::Binary(host_hello.into()))
+                .await
+                .map_err(|e| NetError::Signaling(format!("relay send failed: {e}")))
+        })
+        .await
+        .map_err(|_| NetError::Timeout("relay handshake send timed out".into()))??;
 
         let transcript = build_transcript(
             &client_hello.ed_pubkey,
@@ -482,8 +581,14 @@ pub(crate) async fn accept_lan_stream(
     mut stream: TcpStream,
     identity: &DeviceIdentity,
 ) -> Result<PeerConnection, NetError> {
-    let client_hello_bytes = read_tcp_frame(&mut stream).await?;
-    let client_hello = decode_and_verify_hello(&client_hello_bytes, None)?;
+    let client_hello_bytes = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_tcp_frame_bounded(&mut stream, MAX_HANDSHAKE_FRAME_LEN),
+    )
+    .await
+    .map_err(|_| NetError::Timeout("LAN handshake timed out".into()))??;
+
+    let client_hello = decode_and_verify_hello(&client_hello_bytes, None, None)?;
 
     let local_x = EphemeralSecret::random();
     let local_x_pub = X25519PublicKey::from(&local_x).to_bytes();
@@ -494,7 +599,10 @@ pub(crate) async fn accept_lan_stream(
         &host_nonce,
         Some(&client_hello.nonce),
     );
-    write_tcp_frame(&mut stream, &host_hello).await?;
+
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, write_tcp_frame(&mut stream, &host_hello))
+        .await
+        .map_err(|_| NetError::Timeout("LAN handshake send timed out".into()))??;
 
     let transcript = build_transcript(
         &client_hello.ed_pubkey,
@@ -642,15 +750,24 @@ impl HostSignalRunner {
                 .await
                 {
                     sock.connect(peer_addr).await?;
-                    return PeerConnection::from_udp_responder(sock, &self.identity).await;
+                    return PeerConnection::from_udp_responder(
+                        sock,
+                        &self.identity,
+                        Some(client_pubkey),
+                    )
+                    .await;
                 }
             }
         }
 
         let relay_url = relay_url_from_signal(&self.signal_url, &relay_session_id)?;
         let relay_ws = connect_ws(&relay_url, &self.pinned_server_key, options.tls_config).await?;
-        PeerConnection::from_ws_responder(relay_ws, &self.identity).await
+        PeerConnection::from_ws_responder(relay_ws, &self.identity, Some(client_pubkey)).await
     }
+}
+
+fn is_punch_packet(pkt: &[u8]) -> bool {
+    pkt.len() == 29 && (pkt.starts_with(b"US_PUNCH_PING") || pkt.starts_with(b"US_PUNCH_PONG"))
 }
 
 struct VerifiedHello {
@@ -688,11 +805,20 @@ fn encode_hello(
 fn decode_and_verify_hello(
     bytes: &[u8],
     expected_peer_nonce: Option<&[u8; 16]>,
+    expected_pubkey: Option<[u8; 32]>,
 ) -> Result<VerifiedHello, NetError> {
     if bytes.len() != HANDSHAKE_LEN || &bytes[..4] != HANDSHAKE_MAGIC {
         return Err(NetError::Handshake("invalid handshake hello frame".into()));
     }
     let ed_pubkey: [u8; 32] = bytes[4..36].try_into().unwrap();
+    if let Some(expected) = expected_pubkey {
+        if ed_pubkey != expected {
+            return Err(NetError::Handshake(
+                "peer Ed25519 key did not match signaling key".into(),
+            ));
+        }
+    }
+
     let x_pubkey: [u8; 32] = bytes[36..68].try_into().unwrap();
     let nonce: [u8; 16] = bytes[68..84].try_into().unwrap();
     let sig: [u8; 64] = bytes[84..148].try_into().unwrap();
@@ -884,13 +1010,16 @@ async fn write_tcp_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), NetE
     Ok(())
 }
 
-async fn read_tcp_frame(stream: &mut TcpStream) -> Result<Vec<u8>, NetError> {
+async fn read_tcp_frame_bounded(
+    stream: &mut TcpStream,
+    max_len: usize,
+) -> Result<Vec<u8>, NetError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 16 * 1024 * 1024 {
+    if len > max_len {
         return Err(NetError::MalformedPacket(format!(
-            "TCP frame length {len} exceeds 16 MiB limit"
+            "TCP frame length {len} exceeds {max_len} byte limit"
         )));
     }
     let mut buf = vec![0u8; len];
@@ -898,16 +1027,29 @@ async fn read_tcp_frame(stream: &mut TcpStream) -> Result<Vec<u8>, NetError> {
     Ok(buf)
 }
 
-async fn read_ws_binary(ws: &mut WsStream) -> Result<Vec<u8>, NetError> {
+async fn read_ws_binary_bounded(ws: &mut WsStream, max_len: usize) -> Result<Vec<u8>, NetError> {
     loop {
         match ws.next().await {
-            Some(Ok(WsMessage::Binary(bytes))) => return Ok(bytes.to_vec()),
+            Some(Ok(WsMessage::Binary(bytes))) => {
+                if bytes.len() > max_len {
+                    return Err(NetError::MalformedPacket(format!(
+                        "WebSocket handshake frame length {} exceeds {max_len} byte limit",
+                        bytes.len()
+                    )));
+                }
+                return Ok(bytes.to_vec());
+            }
             Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
             Some(Ok(WsMessage::Close(_))) | None => return Err(NetError::Disconnected),
             Some(Ok(_)) => continue,
             Some(Err(e)) => return Err(NetError::Signaling(format!("relay recv failed: {e}"))),
         }
     }
+}
+
+enum InboundOutcome {
+    Authenticated(Option<Vec<u8>>),
+    Ignored,
 }
 
 struct MuxState {
@@ -990,14 +1132,15 @@ impl MuxState {
     fn handle_inbound(
         &mut self,
         raw: &[u8],
-        app_tx: &mpsc::Sender<(ChannelId, Vec<u8>)>,
-    ) -> Result<Option<Vec<u8>>, NetError> {
+        reliable_tx: &mpsc::UnboundedSender<(ChannelId, Vec<u8>)>,
+        video_tx: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<InboundOutcome, NetError> {
         if raw.len() < 2 {
-            return Ok(None);
+            return Ok(InboundOutcome::Ignored);
         }
         let pkt_type = raw[0];
         let Ok(channel) = ChannelId::try_from(raw[1]) else {
-            return Ok(None);
+            return Ok(InboundOutcome::Ignored);
         };
         let aad = &raw[..2];
         let ct = &raw[2..];
@@ -1007,39 +1150,45 @@ impl MuxState {
             self.cipher.decrypt(channel.as_u8(), aad, ct)
         };
         let Ok(pt) = pt else {
-            return Ok(None);
+            return Ok(InboundOutcome::Ignored);
         };
 
         match pkt_type {
             PKT_VIDEO_FEC if channel == ChannelId::Video => {
                 if let Ok(shard) = FecShard::decode(&pt) {
                     if let Some(frame) = self.fec_rx.push_shard(shard) {
-                        let _ = app_tx.try_send((ChannelId::Video, frame.payload));
+                        let _ = video_tx.try_send(frame.payload);
                     }
                 }
-                Ok(None)
+                Ok(InboundOutcome::Authenticated(None))
             }
             PKT_ARQ_DATA if channel != ChannelId::Video => {
                 if let Ok(pkt) = ArqPacket::decode(&pt) {
                     let idx = channel as usize;
                     let (delivered, ack_seq, sack_bitmap) = self.arq_rx[idx].on_packet(pkt);
                     for msg in delivered {
-                        let _ = app_tx.try_send((channel, msg));
+                        reliable_tx
+                            .send((channel, msg))
+                            .map_err(|_| NetError::Disconnected)?;
                     }
                     let mut ack_pt = [0u8; 12];
                     ack_pt[..4].copy_from_slice(&ack_seq.to_be_bytes());
                     ack_pt[4..12].copy_from_slice(&sack_bitmap.to_be_bytes());
-                    return Ok(Some(self.seal_packet(PKT_ARQ_ACK, channel, &ack_pt)?));
+                    return Ok(InboundOutcome::Authenticated(Some(self.seal_packet(
+                        PKT_ARQ_ACK,
+                        channel,
+                        &ack_pt,
+                    )?)));
                 }
-                Ok(None)
+                Ok(InboundOutcome::Authenticated(None))
             }
             PKT_ARQ_ACK if channel != ChannelId::Video && pt.len() == 12 => {
                 let ack_seq = u32::from_be_bytes(pt[..4].try_into().unwrap());
                 let sack_bitmap = u64::from_be_bytes(pt[4..12].try_into().unwrap());
                 self.arq_tx[channel as usize].on_ack(ack_seq, sack_bitmap);
-                Ok(None)
+                Ok(InboundOutcome::Authenticated(None))
             }
-            _ => Ok(None),
+            _ => Ok(InboundOutcome::Ignored),
         }
     }
 
@@ -1061,37 +1210,54 @@ impl MuxState {
 fn spawn_udp_connection(
     remote_pubkey: [u8; 32],
     sock: UdpSocket,
-    cipher: SessionCipher,
-    mut initial_rx: VecDeque<Vec<u8>>,
+    mut mux: MuxState,
+    reliable_tx: mpsc::UnboundedSender<(ChannelId, Vec<u8>)>,
+    reliable_rx: mpsc::UnboundedReceiver<(ChannelId, Vec<u8>)>,
+    video_tx: mpsc::Sender<Vec<u8>>,
+    video_rx: mpsc::Receiver<Vec<u8>>,
 ) -> PeerConnection {
     let (out_tx, mut out_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
-    let (app_tx, app_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
 
     let task = tokio::spawn(async move {
-        let mut mux = MuxState::new(cipher, true);
-        while let Some(pkt) = initial_rx.pop_front() {
-            if let Ok(Some(ack)) = mux.handle_inbound(&pkt, &app_tx) {
-                let _ = sock.send(&ack).await;
-            }
-        }
-
         let mut buf = [0u8; 2048];
         let mut tick = tokio::time::interval(ARQ_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut udp_tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
+        let pace_sleep = tokio::time::sleep(UDP_PACING_INTERVAL);
+        tokio::pin!(pace_sleep);
 
         loop {
             tokio::select! {
                 maybe_out = out_rx.recv() => {
                     let Some((ch, payload)) = maybe_out else { break };
                     if let Ok(pkts) = mux.encode_outbound(ch, payload) {
-                        let total = pkts.len();
-                        for (i, p) in pkts.into_iter().enumerate() {
-                            let _ = sock.send(&p).await;
-                            // Pace multi-shard FEC bursts so loopback/OS UDP receive buffers do not overflow.
-                            if total > 8 && i % 8 == 7 {
-                                tokio::time::sleep(Duration::from_micros(250)).await;
+                        let was_empty = udp_tx_queue.is_empty();
+                        udp_tx_queue.extend(pkts);
+                        if was_empty {
+                            for _ in 0..UDP_BURST_BATCH {
+                                if let Some(p) = udp_tx_queue.pop_front() {
+                                    let _ = sock.send(&p).await;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !udp_tx_queue.is_empty() {
+                                pace_sleep.as_mut().reset(tokio::time::Instant::now() + UDP_PACING_INTERVAL);
                             }
                         }
+                    }
+                }
+                _ = &mut pace_sleep, if !udp_tx_queue.is_empty() => {
+                    for _ in 0..UDP_BURST_BATCH {
+                        if let Some(p) = udp_tx_queue.pop_front() {
+                            let _ = sock.send(&p).await;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !udp_tx_queue.is_empty() {
+                        pace_sleep.as_mut().reset(tokio::time::Instant::now() + UDP_PACING_INTERVAL);
                     }
                 }
                 _ = tick.tick() => {
@@ -1104,8 +1270,12 @@ fn spawn_udp_connection(
                 recv_res = sock.recv(&mut buf) => {
                     match recv_res {
                         Ok(len) => {
-                            if let Ok(Some(ack)) = mux.handle_inbound(&buf[..len], &app_tx) {
-                                let _ = sock.send(&ack).await;
+                            match mux.handle_inbound(&buf[..len], &reliable_tx, &video_tx) {
+                                Ok(InboundOutcome::Authenticated(Some(ack))) => {
+                                    let _ = sock.send(&ack).await;
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
                             }
                         }
                         Err(err) if is_transient_udp_error(&err) => continue,
@@ -1120,7 +1290,8 @@ fn spawn_udp_connection(
         mode: TransportMode::P2pUdp,
         remote_pubkey,
         tx: out_tx,
-        rx: app_rx,
+        reliable_rx,
+        video_rx,
         _task: task,
     }
 }
@@ -1132,7 +1303,8 @@ fn spawn_tcp_connection(
     cipher: SessionCipher,
 ) -> PeerConnection {
     let (out_tx, mut out_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
-    let (app_tx, app_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
+    let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+    let (video_tx, video_rx) = mpsc::channel(VIDEO_CHANNEL_CAP);
 
     let task = tokio::spawn(async move {
         let mut mux = MuxState::new(cipher, false);
@@ -1160,13 +1332,17 @@ fn spawn_tcp_connection(
                         }
                     }
                 }
-                frame_res = read_tcp_frame(&mut stream) => {
+                frame_res = read_tcp_frame_bounded(&mut stream, 16 * 1024 * 1024) => {
                     match frame_res {
                         Ok(frame) => {
-                            if let Ok(Some(ack)) = mux.handle_inbound(&frame, &app_tx) {
-                                if write_tcp_frame(&mut stream, &ack).await.is_err() {
-                                    break;
+                            match mux.handle_inbound(&frame, &reliable_tx, &video_tx) {
+                                Ok(InboundOutcome::Authenticated(Some(ack))) => {
+                                    if write_tcp_frame(&mut stream, &ack).await.is_err() {
+                                        break;
+                                    }
                                 }
+                                Ok(_) => {}
+                                Err(_) => break,
                             }
                         }
                         Err(_) => break,
@@ -1180,7 +1356,8 @@ fn spawn_tcp_connection(
         mode,
         remote_pubkey,
         tx: out_tx,
-        rx: app_rx,
+        reliable_rx,
+        video_rx,
         _task: task,
     }
 }
@@ -1191,7 +1368,8 @@ fn spawn_ws_connection(
     cipher: SessionCipher,
 ) -> PeerConnection {
     let (out_tx, mut out_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
-    let (app_tx, app_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(256);
+    let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+    let (video_tx, video_rx) = mpsc::channel(VIDEO_CHANNEL_CAP);
 
     let task = tokio::spawn(async move {
         let mut mux = MuxState::new(cipher, false);
@@ -1222,10 +1400,14 @@ fn spawn_ws_connection(
                 ws_res = ws.next() => {
                     match ws_res {
                         Some(Ok(WsMessage::Binary(bytes))) => {
-                            if let Ok(Some(ack)) = mux.handle_inbound(&bytes, &app_tx) {
-                                if ws.send(WsMessage::Binary(ack.into())).await.is_err() {
-                                    break;
+                            match mux.handle_inbound(&bytes, &reliable_tx, &video_tx) {
+                                Ok(InboundOutcome::Authenticated(Some(ack))) => {
+                                    if ws.send(WsMessage::Binary(ack.into())).await.is_err() {
+                                        break;
+                                    }
                                 }
+                                Ok(_) => {}
+                                Err(_) => break,
                             }
                         }
                         Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
@@ -1241,7 +1423,8 @@ fn spawn_ws_connection(
         mode: TransportMode::RelayTls,
         remote_pubkey,
         tx: out_tx,
-        rx: app_rx,
+        reliable_rx,
+        video_rx,
         _task: task,
     }
 }

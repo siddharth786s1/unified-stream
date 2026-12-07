@@ -1,5 +1,6 @@
 //! LAN mDNS service advertisement/discovery and zero-server direct TCP transport listener.
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -54,6 +55,12 @@ impl LanAdvertiser {
 
     /// Unregisters the mDNS service and shuts down the daemon.
     pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for LanAdvertiser {
+    fn drop(&mut self) {
         let _ = self.daemon.unregister(&self.fullname);
         let _ = self.daemon.shutdown();
     }
@@ -71,7 +78,8 @@ impl LanDiscovery {
         Ok(Self { daemon })
     }
 
-    /// Browses the LAN for up to `timeout` and returns all resolved [`DiscoveredPeer`] entries.
+    /// Browses the LAN for up to `timeout` and returns all resolved [`DiscoveredPeer`] entries
+    /// with addresses merged and deduplicated by `peer_id`.
     pub async fn discover(&self, timeout: Duration) -> Result<Vec<DiscoveredPeer>, NetError> {
         let rx = self
             .daemon
@@ -79,7 +87,7 @@ impl LanDiscovery {
             .map_err(|e| NetError::Mdns(e.to_string()))?;
 
         let found = tokio::task::spawn_blocking(move || {
-            let mut peers = Vec::new();
+            let mut merged: HashMap<PeerId, HashSet<SocketAddr>> = HashMap::new();
             let deadline = std::time::Instant::now() + timeout;
             while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
                 match rx.recv_timeout(remaining) {
@@ -96,16 +104,10 @@ impl LanDiscovery {
                             });
                         if let Ok(peer_id) = PeerId::parse(&peer_id_str) {
                             let port = info.get_port();
-                            let addrs: Vec<SocketAddr> = info
-                                .get_addresses()
-                                .iter()
-                                .map(|scoped_ip| {
-                                    let ip: IpAddr = scoped_ip.to_ip_addr();
-                                    SocketAddr::new(ip, port)
-                                })
-                                .collect();
-                            if !addrs.is_empty() {
-                                peers.push(DiscoveredPeer { peer_id, addrs });
+                            let entry = merged.entry(peer_id).or_default();
+                            for scoped_ip in info.get_addresses() {
+                                let ip: IpAddr = scoped_ip.to_ip_addr();
+                                entry.insert(SocketAddr::new(ip, port));
                             }
                         }
                     }
@@ -113,7 +115,14 @@ impl LanDiscovery {
                     Err(_) => break,
                 }
             }
-            peers
+            merged
+                .into_iter()
+                .filter(|(_, addrs)| !addrs.is_empty())
+                .map(|(peer_id, addrs)| DiscoveredPeer {
+                    peer_id,
+                    addrs: addrs.into_iter().collect(),
+                })
+                .collect::<Vec<_>>()
         })
         .await
         .map_err(|e| NetError::Mdns(e.to_string()))?;
@@ -124,6 +133,12 @@ impl LanDiscovery {
 
     /// Shuts down the mDNS discovery daemon.
     pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for LanDiscovery {
+    fn drop(&mut self) {
         let _ = self.daemon.shutdown();
     }
 }
@@ -145,7 +160,8 @@ impl HostLanListener {
         Ok(self.listener.local_addr()?)
     }
 
-    /// Accepts one incoming direct LAN connection and completes the `X25519` + `Ed25519` handshake.
+    /// Accepts one incoming direct LAN connection and completes the `X25519` + `Ed25519` handshake
+    /// (bounded by a 5-second handshake timeout and 1 KiB max handshake frame).
     pub async fn accept(&self, identity: &DeviceIdentity) -> Result<PeerConnection, NetError> {
         let (stream, _peer_addr) = self.listener.accept().await?;
         let _ = stream.set_nodelay(true);
