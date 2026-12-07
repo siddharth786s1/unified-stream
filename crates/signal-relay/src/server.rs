@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
@@ -31,6 +32,12 @@ struct PeerChannel {
     tx: mpsc::Sender<Vec<u8>>,
 }
 
+struct PendingOffer {
+    conn_id: u64,
+    target_peer_id: PeerId,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
 enum RelayRoom {
     Waiting {
         peer1_tx: mpsc::Sender<Vec<u8>>,
@@ -42,7 +49,7 @@ enum RelayRoom {
 struct RelayState {
     registry: NodeRegistry,
     online_hosts: RwLock<HashMap<PeerId, PeerChannel>>,
-    pending_offers: RwLock<HashMap<(u64, Vec<u8>), PeerChannel>>,
+    pending_offers: RwLock<HashMap<(u64, Vec<u8>), PendingOffer>>,
     relay_rooms: Mutex<HashMap<String, RelayRoom>>,
     shutdown: watch::Receiver<bool>,
 }
@@ -158,9 +165,21 @@ async fn run_tls_http(
                 };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
+                let mut conn_shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    if *conn_shutdown.borrow() {
                         return;
+                    }
+                    let tls_stream = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => return,
+                        accept_res = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            acceptor.accept(stream),
+                        ) => match accept_res {
+                            Ok(Ok(tls_stream)) => tls_stream,
+                            _ => return,
+                        },
                     };
                     let io = TokioIo::new(tls_stream);
                     let service = TowerToHyperService::new(app);
@@ -286,7 +305,7 @@ async fn handle_control_message(
                 None => None,
             };
 
-            let Some(host_tx) = host_tx else {
+            let (Some(target_peer), Some(host_tx)) = (target_peer, host_tx) else {
                 let offline = ControlMessage::PeerOffline(PeerOffline {
                     peer_id: offer.target_peer_id,
                     request_id: offer.request_id,
@@ -298,8 +317,9 @@ async fn handle_control_message(
             let correlation_key = (offer.request_id, offer.client_pubkey.clone());
             state.pending_offers.write().await.insert(
                 correlation_key.clone(),
-                PeerChannel {
+                PendingOffer {
                     conn_id,
+                    target_peer_id: target_peer,
                     tx: tx.clone(),
                 },
             );
@@ -316,21 +336,23 @@ async fn handle_control_message(
         }
         ControlMessage::SessionAnswer(answer) => {
             let key = (answer.request_id, answer.client_pubkey.clone());
-            if let Some(client) = state.pending_offers.write().await.remove(&key) {
-                let _ = client
-                    .tx
-                    .send(ControlMessage::SessionAnswer(answer).encode_prost())
-                    .await;
-            }
+            forward_host_reply(
+                key,
+                registered_peer.as_ref(),
+                ControlMessage::SessionAnswer(answer).encode_prost(),
+                state,
+            )
+            .await;
         }
         ControlMessage::HostBusy(busy) => {
             let key = (busy.request_id, busy.client_pubkey.clone());
-            if let Some(client) = state.pending_offers.write().await.remove(&key) {
-                let _ = client
-                    .tx
-                    .send(ControlMessage::HostBusy(busy).encode_prost())
-                    .await;
-            }
+            forward_host_reply(
+                key,
+                registered_peer.as_ref(),
+                ControlMessage::HostBusy(busy).encode_prost(),
+                state,
+            )
+            .await;
         }
         ControlMessage::Ping(ping) => {
             if let Some(peer_id) = registered_peer.as_ref() {
@@ -342,6 +364,29 @@ async fn handle_control_message(
             let _ = tx.send(pong.encode_prost()).await;
         }
         _ => {}
+    }
+}
+
+async fn forward_host_reply(
+    key: (u64, Vec<u8>),
+    sender_peer: Option<&PeerId>,
+    encoded: Vec<u8>,
+    state: &Arc<RelayState>,
+) {
+    let Some(sender_peer) = sender_peer else {
+        return;
+    };
+    let client_tx = {
+        let mut offers = state.pending_offers.write().await;
+        match offers.get(&key) {
+            Some(entry) if &entry.target_peer_id == sender_peer => {
+                offers.remove(&key).map(|removed| removed.tx)
+            }
+            _ => None,
+        }
+    };
+    if let Some(client_tx) = client_tx {
+        let _ = client_tx.send(encoded).await;
     }
 }
 

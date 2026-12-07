@@ -255,7 +255,47 @@ async fn ws_signaling_conflict_and_correlated_offer_answer_busy_offline() {
         other => panic!("expected HostBusy at client, got {other:?}"),
     }
 
-    // 5. Client requests an offline peer -> PeerOffline.
+    // 5. Unregistered / wrong-host connection cannot hijack pending offer with spoofed HostBusy.
+    let offer_3 = SessionOffer {
+        request_id: 104,
+        ..offer_1.clone()
+    };
+    send_control_msg(
+        &mut ws_client,
+        &ControlMessage::SessionOffer(offer_3.clone()),
+    )
+    .await;
+    match recv_control_msg(&mut ws_host_a).await {
+        ControlMessage::SessionOffer(received) => assert_eq!(received.request_id, 104),
+        other => panic!("expected third SessionOffer at host A, got {other:?}"),
+    }
+
+    // Attacker (ws_host_b, which failed to register "0021") sends spoofed HostBusy.
+    let spoofed_busy = HostBusy {
+        peer_id: "0021".into(),
+        reason: "spoofed hijack".into(),
+        request_id: 104,
+        client_pubkey: client.pubkey_bytes().to_vec(),
+    };
+    send_control_msg(&mut ws_host_b, &ControlMessage::HostBusy(spoofed_busy)).await;
+
+    // Give relay a brief moment to process attacker's frame, then real host A replies SessionAnswer.
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let answer_3 = SessionAnswer {
+        request_id: 104,
+        ..answer_1
+    };
+    send_control_msg(
+        &mut ws_host_a,
+        &ControlMessage::SessionAnswer(answer_3.clone()),
+    )
+    .await;
+    match recv_control_msg(&mut ws_client).await {
+        ControlMessage::SessionAnswer(received) => assert_eq!(received, answer_3),
+        other => panic!("expected SessionAnswer from real host A, got {other:?}"),
+    }
+
+    // 6. Client requests an offline peer -> PeerOffline.
     let offline_offer = SessionOffer {
         target_peer_id: "0021-ABCDEF".into(),
         request_id: 103,

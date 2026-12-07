@@ -18,15 +18,31 @@ pub async fn run_stun_server(socket: Arc<UdpSocket>, mut shutdown: watch::Receiv
                 }
             }
             recv_res = socket.recv_from(&mut buf) => {
-                let Ok((len, peer_addr)) = recv_res else {
-                    break;
-                };
-                if let Some(response) = build_binding_response(&buf[..len], peer_addr) {
-                    let _ = socket.send_to(&response, peer_addr).await;
+                match recv_res {
+                    Ok((len, peer_addr)) => {
+                        if let Some(response) = build_binding_response(&buf[..len], peer_addr) {
+                            let _ = socket.send_to(&response, peer_addr).await;
+                        }
+                    }
+                    Err(err) if is_transient_udp_error(&err) => continue,
+                    Err(_) => break,
                 }
             }
         }
     }
+}
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+    )
 }
 
 fn build_binding_response(packet: &[u8], peer_addr: SocketAddr) -> Option<Vec<u8>> {
