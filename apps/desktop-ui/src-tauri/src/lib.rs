@@ -356,6 +356,17 @@ pub fn run_stream_session_child() -> i32 {
 }
 
 fn emit_child_error(msg: &str) {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let log_dir = base.join("UnifiedStream");
+        let _ = std::fs::create_dir_all(&log_dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("client-session.log"))
+        {
+            let _ = writeln!(file, "{msg}");
+        }
+    }
     emit_child_event(&StreamChildEvent::Error {
         error: msg.to_owned(),
     });
@@ -370,17 +381,39 @@ fn emit_child_event(ev: &StreamChildEvent) {
     }
 }
 
+fn parse_direct_addr(raw: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, 9800));
+    }
+    let with_port = if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:9800")
+    };
+    let mut resolved = with_port
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid direct LAN address '{trimmed}': {e}"))?;
+    // Prefer IPv4 loopback/LAN addresses first so `localhost:9800` matches `0.0.0.0:9800`.
+    let mut addrs: Vec<SocketAddr> = resolved.by_ref().collect();
+    addrs.sort_by_key(|a| u8::from(!a.is_ipv4()));
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("could not resolve direct LAN address '{trimmed}'"))
+}
+
 fn build_stream_config(req: &ConnectRequestDto) -> Result<StreamConfig, String> {
     let target_peer = PeerId::parse(req.peer_id.trim()).map_err(|e| e.to_string())?;
     let direct_addr = if req.direct_addr.trim().is_empty() {
         None
     } else {
-        Some(
-            req.direct_addr
-                .trim()
-                .parse::<SocketAddr>()
-                .map_err(|e| format!("invalid direct LAN address: {e}"))?,
-        )
+        Some(parse_direct_addr(&req.direct_addr)?)
     };
     let pinned_server_key = if req.pinned_key_hex.trim().is_empty() {
         [0u8; 32]
@@ -575,5 +608,15 @@ mod tests {
         assert_eq!(cfg.codec, VideoCodec::Hevc);
         assert_eq!(cfg.max_bitrate_bps, 25_000_000);
         assert!(cfg.fullscreen);
+    }
+
+    #[test]
+    fn direct_addr_accepts_localhost_and_bare_ip() {
+        let localhost = parse_direct_addr("localhost:9800").expect("localhost:9800");
+        assert_eq!(localhost.port(), 9800);
+        assert!(localhost.is_ipv4());
+
+        let bare_ip = parse_direct_addr("127.0.0.1").expect("bare ip");
+        assert_eq!(bare_ip, "127.0.0.1:9800".parse::<SocketAddr>().unwrap());
     }
 }

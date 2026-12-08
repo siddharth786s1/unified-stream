@@ -504,11 +504,25 @@ async fn connect_peer(
                     cfg.target_peer
                 )))
             })?;
+        let mut addrs = discovered.addrs;
+        addrs.sort_by_key(|a| match a.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_loopback() => 0u8,
+            std::net::IpAddr::V4(_) => 1u8,
+            std::net::IpAddr::V6(_) => 2u8,
+        });
         let mut last_err = None;
-        for addr in discovered.addrs {
-            match PeerConnection::connect_direct_lan(addr, identity).await {
-                Ok(conn) => return Ok(conn),
-                Err(err) => last_err = Some(err),
+        for addr in addrs {
+            match tokio::time::timeout(
+                Duration::from_millis(1500),
+                PeerConnection::connect_direct_lan(addr, identity),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err(err)) => last_err = Some(err),
+                Err(_) => {
+                    last_err = Some(NetError::Timeout("direct LAN connect timed out".to_owned()))
+                }
             }
         }
         return Err(ClientError::Network(last_err.unwrap_or_else(|| {
